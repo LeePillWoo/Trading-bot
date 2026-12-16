@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .broker.base import Account, Broker
+from . import review
 from .commentary import close_comment, morning_comment
 from .config import BotConfig
 from .fmt import arrow, b, esc, i, kdate, pct, signed_won, won
@@ -54,8 +55,8 @@ def is_halt(message: str) -> bool:
 
 COMMANDS = [("/status", "간단 상태"), ("/report", "자세한 계좌 보고서"),
             ("/stop", "비상정지 (모든 주문 중단)"), ("/start", "매매 재개"),
-            ("/rebalance", "오늘 매매 다시 실행 (장중)"), ("/export", "기기 이사용 상태 내보내기"),
-            ("/help", "명령 목록")]
+            ("/rebalance", "오늘 매매 다시 실행 (장중)"), ("/review", "최근 30일 매도 복기 (잘 팔았나)"),
+            ("/export", "기기 이사용 상태 내보내기"), ("/help", "명령 목록")]
 
 
 def help_html(extra: list[tuple[str, str]] = ()) -> str:
@@ -134,6 +135,8 @@ class BotState:
         # 오늘 체결 접수된 매매 (보고용): {"side","symbol","qty","buy","sell","pnl","reason"}
         self.trades_today: list[dict] = data.get("trades_today", [])
         self.halt_tries: int = data.get("halt_tries", 0)  # 오늘 거래 중단으로 매매를 다시 시도한 횟수
+        # 매도 기록 (복기용, review.py): 판 뒤 가격이 어떻게 됐는지 금요일·월말에 평가
+        self.exits: list[dict] = data.get("exits", [])
 
     def roll(self, today: str) -> None:
         if self.date != today:
@@ -155,7 +158,7 @@ class BotState:
             "paused": self.paused, "pause_reason": self.pause_reason,
             "portfolio_month": self.portfolio_month, "holdings": self.holdings,
             "universe": self.universe, "scalp": self.scalp, "trades_today": self.trades_today,
-            "halt_tries": self.halt_tries,
+            "halt_tries": self.halt_tries, "exits": self.exits,
         }, ensure_ascii=False, indent=2))
 
 
@@ -338,6 +341,24 @@ class TradingBot:
             except Exception as e:
                 log.warning("%s 수급 조회 실패: %s", sym, e)
         return df
+
+    def review_text(self, now: datetime, mode: str) -> str:
+        """매도 복기. mode: weekly(금요일, 판 지 5일 이상·미복기분만, 복기 표시) / monthly(이번 달 전부) / recent(/review)."""
+        today = now.date()
+        self.state.exits = review.prune(self.state.exits, today)
+        if mode == "weekly":
+            items, title = review.weekly_due(self.state.exits, today), "주간 매도 복기 (판 지 일주일쯤 지난 매도)"
+        elif mode == "monthly":
+            items, title = review.month_exits(self.state.exits, today), f"{today.month}월 매도 결산"
+        else:
+            items, title = review.recent(self.state.exits, today), "최근 30일 매도 복기"
+        acc = self.broker.account()
+        text = review.section(title, items, lambda sym: self._price(sym, acc), self.label_of, today)
+        if mode == "weekly":
+            for e in items:
+                e["weekly_done"] = True
+        self.state.save()
+        return text
 
     def morning_comment(self) -> str:
         n_hold = sum(len(self.ledger(sl)) for sl in self.sleeves)
@@ -553,6 +574,7 @@ class TradingBot:
                 self.ledger(sleeve).pop(symbol, None)
             self.state.trades_today.append({"side": "sell", "symbol": symbol, "qty": res.qty, "buy": held["price"],
                                             "sell": sell_price, "reason": reason})
+            review.record(self.state.exits, datetime.now(KST), symbol, res.qty, held["price"], sell_price, reason)
             self.state.realized_today += res.qty * (sell_price - held.get("ref", held["price"]))
             self.state.realized_total += res.qty * (sell_price - held["price"])
             cost, proceeds = res.qty * held["price"], res.qty * sell_price
@@ -943,6 +965,9 @@ class TradingBot:
             self.notify(self.status_text(), html=True)
         elif cmd == "/report":
             self.notify(self.report_text(), html=True)
+        elif cmd == "/review":
+            text = self.review_text(datetime.now(KST), "recent")
+            self.notify(text or "최근 30일 동안 판 종목이 없습니다.", html=bool(text))
         elif cmd.startswith("/scalp") and self.scalp:
             self.scalp.command(cmd, datetime.now(KST))
         else:
@@ -962,6 +987,15 @@ class TradingBot:
                 log.exception("총평 생성 실패")
                 comment = ""
             self.notify(f"🌙 {b('장 마감 보고')} · {kdate(now)}\n\n{self.account_report(acc)}{comment}", html=True)
+            # 매도 복기: 금요일엔 주간, 월말엔 한 달 결산 (둘 다면 둘 다). 판 게 없으면 보내지 않음
+            for mode, due in (("weekly", now.weekday() == 4), ("monthly", review.is_month_end(now.date()))):
+                if due:
+                    try:
+                        text = self.review_text(now, mode)
+                        if text:
+                            self.notify(text, html=True)
+                    except Exception:
+                        log.exception("매도 복기 실패")
         if not is_market_open(now) or self.state.holiday or self.state.paused:
             return
         self.check_risk(self.broker.account())
