@@ -229,3 +229,27 @@ def test_investor_flow(tmp_path):
     url, _, body = b.session.calls[-1]
     assert url.startswith("https://api.nhplug.com:8443/krstock/quote/v1/currentInvestor")
     assert body == {"market_cd": "KRX", "iem_cd": "005930", "array_cnt": "10"}
+
+
+def test_rate_limit_retries_then_succeeds(tmp_path, monkeypatch):
+    import trading_bot.broker.namuh as nm
+    sleeps = []
+    monkeypatch.setattr(nm.time, "sleep", lambda s: sleeps.append(s))
+    b = make(tmp_path)
+    server = b.session
+    orig = server.post
+    state = {"left": 2}
+
+    def flaky(url, **kw):
+        if not url.endswith("/oauth2/token") and state["left"]:
+            state["left"] -= 1
+            return Resp({"error_code": "IGW42901", "error_description": "시스템 총 호출 거래건수를 초과하였습니다."}, 429)
+        return orig(url, **kw)
+
+    server.post = flaky
+    assert b.current_price("005930") == 71000
+    assert sleeps[:2] == [2, 5]
+    state["left"] = 99
+    with pytest.raises(nm.NamuhApiError, match="429"):
+        b.current_price("005930")  # 계속 거절되면 세 번 쉬고 포기
+    assert sleeps[2:] == [2, 5, 10]

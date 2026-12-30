@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 
 PORT = 8443
 MIN_INTERVAL = 0.25  # 초당 4회
+THROTTLE_WAITS = (2, 5, 10)  # 429 를 받으면 이만큼(초) 쉬고 다시 시도
 
 
 class NamuhApiError(RuntimeError):
@@ -137,12 +138,14 @@ class NamuhBroker(Broker):
 
     # ---------- 공통 호출 ----------
     def _post(self, base_url: str, path: str, input_0: dict) -> dict:
-        for attempt in range(2):
+        refreshed = False
+        throttle_waits = list(THROTTLE_WAITS)
+        while True:
             wait = self._min_interval - (time.monotonic() - self._last_call)
             if wait > 0:
                 time.sleep(wait)
             resp = self.session.post(f"{base_url}{path}", headers={
-                "authorization": f"Bearer {self._access_token(force=attempt > 0)}",
+                "authorization": f"Bearer {self._access_token(force=refreshed)}",
                 "x-client-id": self.cfg.app_key,
                 "x-client-secret": self.cfg.app_secret,
                 "content-type": "application/json; charset=UTF-8",
@@ -153,7 +156,14 @@ class NamuhBroker(Broker):
             except ValueError:
                 data = resp.text
             # 토큰 무효일 때만 1회 재발급 (429 등에는 재발급하지 않음)
-            if attempt == 0 and (resp.status_code == 401 or "IGW40043" in str(resp.text)):
+            if not refreshed and (resp.status_code == 401 or "IGW40043" in str(resp.text)):
+                refreshed = True
+                continue
+            # 호출 한도 초과(429)는 게이트웨이가 거절한 것이라 실행되지 않았다 → 잠깐 쉬고 다시 (주문도 안전)
+            if resp.status_code == 429 and throttle_waits:
+                pause = throttle_waits.pop(0)
+                log.warning("호출 한도 초과(429) %s → %.0f초 뒤 재시도", path, pause)
+                time.sleep(pause)
                 continue
             break
         if resp.status_code == 429:
