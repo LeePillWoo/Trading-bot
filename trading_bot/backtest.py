@@ -98,6 +98,13 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
     prios = {s: prio_fn(df) for s, df in data.items()} if prio_fn else {}
     entry_fn = getattr(strategy, "entry_ok", None)
     entry_ok = {s: entry_fn(df) for s, df in data.items()} if entry_fn else {}
+    # 상황 판단 손절: 산 날·산 가격 기준 (실매매의 held_exit 와 같은 규칙)
+    guard = getattr(strategy, "guard", 0)
+    rsi, flow, base_mkt, cuts = {}, {}, {}, {}
+    if guard:
+        rsi = {s: strategy.rsi(df["close"], strategy.period) for s, df in data.items()}
+        flow = {s: strategy.flow_sum(df) for s, df in data.items()}
+        last_mkt: dict[str, float] = {}
     prio_at: dict[str, float] = {}  # 매수 대기 종목의 우선순위 (결정한 날 기준, 작을수록 먼저)
     dates = sorted(set().union(*(df.index for df in data.values())))
 
@@ -131,6 +138,8 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
                     t = Trade(sym, date, open_price, qty)
                     positions[sym] = t
                     trades.append(t)
+                    if guard:
+                        base_mkt[sym] = last_mkt.get(sym, float("nan"))
             pending.pop(sym)
 
         # 2) 오늘 종가로 다음날 주문 결정
@@ -142,6 +151,23 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
             target = int(signals[sym].at[date])
             if target == 0:
                 blocked.discard(sym)
+            if guard:
+                mkt = float(df.at[date, "mkt"]) if "mkt" in df.columns else float("nan")
+                last_mkt[sym] = mkt
+                if sym in positions:
+                    why = strategy.cut(close / positions[sym].entry_price - 1, mkt / base_mkt[sym] - 1,
+                                       float(flow[sym].at[date]))
+                    if why and target:
+                        pending[sym], cuts[sym] = f"sell:손절({why})", 0
+                        continue
+                elif sym in cuts:  # 손절 뒤: RSI 회복(1) → 새 과매도(해제)
+                    r = rsi[sym].at[date]
+                    if r > strategy.REARM:
+                        cuts[sym] = 1
+                    elif cuts[sym] and r < strategy.oversold:
+                        del cuts[sym]
+                    if sym in cuts:
+                        continue
             if sym in positions:
                 reason = exit_reason(positions[sym].entry_price, close, risk)
                 if reason:

@@ -47,7 +47,7 @@ def test_strategy_report_runs_all_variants(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     for label, *_ in audit.variants({}):
         assert f"\n{label} | " in out
-    assert "단순보유 | " in out
+    assert "단순보유 | " in out and "===== 끝" in out
 
 
 def test_backtest_account_limits():

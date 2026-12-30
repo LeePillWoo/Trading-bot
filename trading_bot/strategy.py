@@ -30,7 +30,7 @@ class Strategy:
     def signals(self, df: pd.DataFrame) -> pd.Series:
         raise NotImplementedError
 
-    def explain(self, df: pd.DataFrame, target: int) -> str:
+    def explain(self, df: pd.DataFrame, target: int, held: tuple | None = None) -> str:
         """보고용: 마지막 봉 기준으로 왜 보유(1)/미보유(0)인지 한 줄 설명. 모르면 빈 문자열."""
         return ""
 
@@ -43,7 +43,7 @@ class Strategy:
         """보유 신호(1)인 종목을 지금 새로 사도 되는지. False 면 이미 보유 중일 때만 유지한다."""
         return pd.Series(True, index=df.index)
 
-    def outlook(self, df: pd.DataFrame) -> dict:
+    def outlook(self, df: pd.DataFrame, held: tuple | None = None) -> dict:
         """보유 종목 전망 (마감 보고 총평용). 마지막 봉까지 반영해 '다음 장 아침에 팔 것인지' 등을 돌려준다.
         키: sell_tomorrow(bool), why(str), rsi(float), room(손절선까지 여유, 비율) — 전략마다 있는 것만."""
         try:
@@ -73,7 +73,7 @@ class SmaCrossStrategy(Strategy):
         slow = close.rolling(self.long).mean()
         return (fast > slow).astype(int).where(slow.notna(), 0)
 
-    def explain(self, df: pd.DataFrame, target: int) -> str:
+    def explain(self, df: pd.DataFrame, target: int, held: tuple | None = None) -> str:
         close = df["close"]
         f, sl = close.rolling(self.short).mean().iloc[-1], close.rolling(self.long).mean().iloc[-1]
         if pd.isna(sl):
@@ -86,15 +86,12 @@ class SmaCrossStrategy(Strategy):
 class RsiStrategy(Strategy):
     """RSI가 과매도(oversold) 아래로 내려가면 매수, 과매수(overbought) 위로 올라가면 매도.
 
-    상황 판단 손절 (guard > 0):
-    과매도 매수는 '잠깐 빠졌다가 반등한다'에 거는 것이다. 그 판단이 틀린 신호가 나오면 판다.
-    - 신호일 종가보다 guard(예 10%) 넘게 더 빠졌는데
-      · 최근 flow_days 일 외국인+기관(연기금 포함)이 순매도 중이거나 (큰손 이탈)
-      · 같은 기간 시장(코스피200)보다 guard/2 넘게 더 빠졌으면 (시장 탓이 아닌 종목 문제)
-      → '바닥이 안 보이는 하락'으로 보고 매도.
-    - 시장 전체가 같이 빠졌고 큰손이 사들이고 있으면 → 일시적 하락(기회)으로 보고 계속 보유.
-    - 신호일 대비 floor(예 25%) 넘게 빠지면 이유 불문 매도 (최후 안전장치).
-    손절 후에는 RSI가 50 위로 회복하기 전까지 다시 사지 않는다 (떨어지는 칼날 반복 매수 방지).
+    상황 판단 손절 (guard > 0): 봇이 산 가격보다 guard(예 15%) 넘게 빠졌을 때
+    - 최근 flow_days 일 외국인+기관(연기금 포함)이 순매도 중이거나 (큰손 이탈)
+      같은 기간 시장(코스피200)보다 guard/2 넘게 더 빠졌으면 (종목 문제) → 매도.
+    - 시장이 같이 빠졌고 큰손이 사들이고 있으면 → 일시적 하락으로 보고 보유.
+    - floor(예 25%) 넘게 빠지면 이유 불문 매도.
+    손절 후에는 RSI가 REARM 위로 회복했다가 새로 과매도가 될 때만 다시 산다.
     시장 데이터는 df["mkt"] (코스피200 추종 지수 종가), 수급은 df["foreign"], df["institution"].
     """
 
@@ -138,107 +135,110 @@ class RsiStrategy(Strategy):
     def entry_ok(self, df: pd.DataFrame) -> pd.Series:
         return self.rsi(df["close"], self.period).fillna(100.0) <= self.entry_max
 
-    def _walk(self, df: pd.DataFrame) -> tuple[list[int], dict]:
-        """봉마다 보유 상태를 계산. 마지막 봉의 판단 근거(info)도 같이 돌려준다 (보고용)."""
-        rsi = self.rsi(df["close"], self.period)
-        close = df["close"].to_numpy(dtype=float)
-        mkt = df["mkt"].to_numpy(dtype=float) if "mkt" in df.columns else None
-        flow = self.flow_sum(df).to_numpy(dtype=float)
-        pos, state, armed = [], 0, True
-        entry = info = cut_info = None
-        for k, value in enumerate(rsi):
-            info = None
-            if pd.notna(value):
-                if state == 0:
-                    if not armed and value > self.REARM:
-                        armed, cut_info = True, None
-                    if armed and value < self.oversold:
-                        state, entry, cut_info = 1, k, None
-                elif value > self.overbought:
-                    state = 0
-                elif self.guard:
-                    drop = close[k] / close[entry] - 1
-                    mdrop = mkt[k] / mkt[entry] - 1 if mkt is not None and mkt[entry] > 0 else float("nan")
-                    info = {"entry": df.index[entry], "date": df.index[k], "drop": drop, "mdrop": mdrop,
-                            "flow": flow[k]}
-                    cut = ""
-                    if drop <= -self.floor:
-                        cut = "floor"
-                    elif drop <= -self.guard:
-                        if flow[k] < 0:
-                            cut = "flow"
-                        elif drop - mdrop <= -self.guard / 2:
-                            cut = "relative"
-                    if cut:
-                        info["cut"] = cut
-                        state, armed, cut_info = 0, False, info
-            pos.append(state)
-        # 보유 중이면 오늘 판단 근거, 손절로 나온 뒤 아직 재진입 대기 중이면 그 손절 근거를 돌려준다
-        return pos, info or cut_info or {}
-
     def signals(self, df: pd.DataFrame) -> pd.Series:
-        return pd.Series(self._walk(df)[0], index=df.index, dtype=int)
+        """과매도~과매수 사이면 1. 산 뒤의 손절은 산 날·산 가격이 있어야 하므로 held_exit 에서 따로 판단한다."""
+        pos, state = [], 0
+        for value in self.rsi(df["close"], self.period):
+            if value < self.oversold:
+                state = 1
+            elif value > self.overbought:
+                state = 0
+            pos.append(state)
+        return pd.Series(pos, index=df.index, dtype=int)
 
-    def outlook(self, df: pd.DataFrame) -> dict:
-        rsi = self.rsi(df["close"], self.period).dropna()
-        if rsi.empty:
-            return {}
-        now = float(rsi.iloc[-1])
-        pos, info = self._walk(df)
-        out = {"rsi": now, "sell_tomorrow": pos[-1] == 0}
-        if pos[-1] == 0:
-            if info.get("cut"):
-                out["why"] = {"floor": "최후 안전장치 손절", "flow": "큰손 이탈로 손절",
-                              "relative": "시장 대비 급락으로 손절"}[info["cut"]]
-            elif now > self.overbought:
-                out["why"] = f"과매수 RSI {now:.0f}, 차익 실현"
-            else:
-                out["why"] = "매도 신호"
-        elif info and self.guard:
-            out["room"] = max(0.0, info["drop"] + self.guard)  # 손절선(-guard)까지 남은 여유
+    # ---------- 상황 판단 손절 ----------
+    def cut(self, drop: float, mdrop: float, flow: float) -> str:
+        """손절 사유 (없으면 빈 문자열). drop=산 가격 대비, mdrop=같은 기간 시장, flow=외국인+기관 순매수."""
+        if not self.guard:
+            return ""
+        if drop <= -self.floor:
+            return "floor"
+        if drop <= -self.guard:
+            if flow < 0:
+                return "flow"
+            if drop - mdrop <= -self.guard / 2:
+                return "relative"
+        return ""
+
+    def held_exit(self, df: pd.DataFrame, price: float, since) -> dict:
+        """보유 종목을 산 날(since)과 산 가격 기준으로 매일 판단한다. "sell" 이 있으면 매도.
+
+        과거 신호를 처음부터 다시 계산하지 않으므로, 데이터 기간이 하루 밀렸다고 판단이 뒤집히지 않는다.
+        봇이 꺼져 있던 날의 매도 신호도 놓치지 않게 산 날부터 모든 날을 본다.
+        """
+        rsi, flow = self.rsi(df["close"], self.period), self.flow_sum(df)
+        since = pd.Timestamp(since)
+        before = df["mkt"][df.index < since].dropna() if "mkt" in df.columns else []
+        base = float(before.iloc[-1]) if len(before) else float("nan")
+        info = {"entry": since, "date": df.index[-1], "rsi": float(rsi.iloc[-1]), "drop": 0.0,
+                "mdrop": float("nan"), "flow": float(flow.iloc[-1])}
+        for day in df.index[df.index >= since]:
+            info.update(date=day, rsi=float(rsi[day]), drop=float(df["close"][day]) / price - 1,
+                        mdrop=float(df["mkt"][day]) / base - 1 if base == base else float("nan"), flow=float(flow[day]))
+            if info["rsi"] > self.overbought:
+                return {**info, "sell": "overbought"}
+            if why := self.cut(info["drop"], info["mdrop"], info["flow"]):
+                return {**info, "sell": why}
+        return info
+
+    def rearmed(self, df: pd.DataFrame, cut_day) -> bool:
+        """손절한 종목을 다시 사도 되는지: 손절 뒤 RSI 가 REARM 위로 회복했다가 새로 과매도가 됐을 때만."""
+        up = False
+        for value in self.rsi(df["close"], self.period)[df.index >= pd.Timestamp(cut_day)]:
+            if value > self.REARM:
+                up = True
+            elif up and value < self.oversold:
+                return True
+        return False
+
+    CUT_TEXT = {"floor": "최후 안전장치", "flow": "더 빠지는데 외국인+기관이 계속 팔고 있음 (큰손 이탈)",
+                "relative": "시장보다 훨씬 더 빠짐 (시장 탓이 아닌 종목 문제)"}
+    CUT_SHORT = {"floor": "최후 안전장치 손절", "flow": "큰손 이탈로 손절", "relative": "시장 대비 급락으로 손절"}
+
+    def outlook(self, df: pd.DataFrame, held: tuple | None = None) -> dict:
+        """held = (산 가격, 산 날)."""
+        if not held:
+            return super().outlook(df)
+        info = self.held_exit(df, *held)
+        out = {"rsi": info["rsi"], "sell_tomorrow": "sell" in info}
+        if "sell" in info:
+            out["why"] = self.CUT_SHORT.get(info["sell"], f"과매수 RSI {info['rsi']:.0f}, 차익 실현")
+        elif self.guard:
+            out["room"] = max(0.0, info["drop"] + self.guard)  # 손절선까지 남은 여유
         return out
 
     def guard_note(self, info: dict) -> str:
-        if not info:
-            return ""
-        parts = [f"{_md(info['entry'])} 신호 이후 {info['drop']:+.1%}"]
+        parts = [f"산 가격 대비 {info['drop']:+.1%}"]
         if pd.notna(info["mdrop"]):
-            parts.append(f"시장 {info['mdrop']:+.1%}")
+            parts.append(f"같은 기간 시장 {info['mdrop']:+.1%}")
         if pd.notna(info["flow"]):
             parts.append(f"외국인+기관 {self.flow_days}일 {info['flow']:+,.0f}주")
         return " · ".join(parts)
 
-    def explain(self, df: pd.DataFrame, target: int) -> str:
+    def explain(self, df: pd.DataFrame, target: int, held: tuple | None = None) -> str:
         rsi = self.rsi(df["close"], self.period).dropna()
         if rsi.empty:
             return ""
         now = rsi.iloc[-1]
-        _, info = self._walk(df)
-        if info.get("cut"):
-            why = {"floor": f"신호일 대비 {self.floor:.0%} 넘게 하락 (최후 안전장치)",
-                   "flow": "더 빠지는데 외국인+기관이 계속 팔고 있음 (큰손 이탈)",
-                   "relative": "시장보다 훨씬 더 빠짐 (시장 탓이 아닌 종목 문제)"}[info["cut"]]
-            when = f" · {_md(info['date'])} 종가 기준 판단" if info["date"] != rsi.index[-1] else ""
-            return (f"상황 판단 손절: {why} · {self.guard_note(info)}{when}"
-                    f" · 재매수는 RSI {self.REARM} 회복 후 (어제 RSI {now:.0f})")
+        if held:
+            info = self.held_exit(df, *held)
+            why = info.get("sell")
+            if why == "overbought":
+                return f"과매수: {_md(info['date'])} RSI {info['rsi']:.0f} ({self.overbought:g} 위) → 차익 실현"
+            if why:
+                return f"상황 판단 손절: {self.CUT_TEXT[why]} · {self.guard_note(info)}"
+            text = f"어제 RSI {now:.0f} ({self.overbought:g} 넘으면 매도) · {self.guard_note(info)}"
+            if self.guard and info["drop"] <= -self.guard:
+                text += " → 시장과 같이 빠졌고 큰손 매수 중: 일시적 하락으로 보고 보유"
+            return text
         if target:
             low = rsi[rsi < self.oversold]
-            when = f"{_md(low.index[-1])} RSI {low.iloc[-1]:.0f}로 과매도({self.oversold:g} 아래) → 반등 노림" if len(low) else ""
-            text = f"{when} · 어제 RSI {now:.0f}".strip(" ·")
-            if info:
-                text += f" · {self.guard_note(info)}"
-                if info["drop"] <= -self.guard:
-                    text += " → 시장과 같이 빠졌고 큰손 매수 중: 일시적 하락으로 보고 보유"
-            else:
-                fl = self.flow_sum(df).iloc[-1]
-                if pd.notna(fl):
-                    text += f" · 외국인+기관 {self.flow_days}일 {fl:+,.0f}주{' (순매수)' if fl > 0 else ''}"
+            text = f"{_md(low.index[-1])} RSI {low.iloc[-1]:.0f}로 과매도({self.oversold:g} 아래) → 반등 노림 · 어제 RSI {now:.0f}"
+            fl = self.flow_sum(df).iloc[-1]
+            if pd.notna(fl):
+                text += f" · 외국인+기관 {self.flow_days}일 {fl:+,.0f}주{' (순매수)' if fl > 0 else ''}"
             return text
-        high = rsi[rsi > self.overbought]
-        if len(high) and high.index[-1] == rsi.index[-1]:
-            return f"과매수: 어제 RSI {now:.0f} ({self.overbought:g} 위) → 차익 실현"
-        when = f" ({_md(high.index[-1])} RSI {high.iloc[-1]:.0f} 과매수)" if len(high) else ""
-        return f"과매수 신호 후 미보유{when} · 어제 RSI {now:.0f}"
+        return f"매수 신호 없음 · 어제 RSI {now:.0f}"
 
 
 class BreakoutStrategy(Strategy):
@@ -262,7 +262,7 @@ class BreakoutStrategy(Strategy):
             pos.append(state)
         return pd.Series(pos, index=df.index, dtype=int)
 
-    def explain(self, df: pd.DataFrame, target: int) -> str:
+    def explain(self, df: pd.DataFrame, target: int, held: tuple | None = None) -> str:
         up = df["high"].rolling(self.entry).max().shift(1).iloc[-1]
         lo = df["low"].rolling(self.exit).min().shift(1).iloc[-1]
         c = df["close"].iloc[-1]
@@ -309,7 +309,7 @@ class SmaFlowStrategy(Strategy):
             pos.append(state)
         return pd.Series(pos, index=df.index, dtype=int)
 
-    def explain(self, df: pd.DataFrame, target: int) -> str:
+    def explain(self, df: pd.DataFrame, target: int, held: tuple | None = None) -> str:
         base = SmaCrossStrategy(self.short, self.long).explain(df, target)
         fl = self.flow_sum(df).iloc[-1]
         return f"{base} · 최근 {self.flow_days}일 외국인+기관 {fl:+,.0f}주" if pd.notna(fl) else base

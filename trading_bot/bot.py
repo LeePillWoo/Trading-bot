@@ -144,6 +144,9 @@ class BotState:
         # 오늘 체결 접수된 매매 (보고용): {"side","symbol","qty","buy","sell","pnl","reason"}
         self.trades_today: list[dict] = data.get("trades_today", [])
         self.halt_tries: int = data.get("halt_tries", 0)  # 오늘 거래 중단으로 매매를 다시 시도한 횟수
+        # 상황 판단 손절한 종목 → 날짜. RSI 가 회복했다가 새로 과매도가 될 때까지 다시 사지 않는다
+        self.cuts: dict[str, str] = data.get("cuts") or {
+            e["symbol"]: e["date"] for e in data.get("exits", []) if e.get("kind") == "손절"}
         self.data_tries: int = data.get("data_tries", 0)  # 오늘 데이터 조회 실패로 다시 시도한 횟수
         # 매도 기록 (복기용, review.py): 판 뒤 가격이 어떻게 됐는지 금요일·월말에 평가
         self.exits: list[dict] = data.get("exits", [])
@@ -185,7 +188,7 @@ class BotState:
             "portfolio_month": self.portfolio_month, "holdings": self.holdings,
             "universe": self.universe, "scalp": self.scalp, "trades_today": self.trades_today,
             "halt_tries": self.halt_tries, "exits": self.exits,
-            "data_tries": self.data_tries,
+            "data_tries": self.data_tries, "cuts": self.cuts,
         }, ensure_ascii=False, indent=2)
         # 임시 파일에 다 쓴 뒤 바꿔치기: 저장 도중 앱이 죽어도(안드로이드) 파일이 반쪽이 되지 않는다
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -237,6 +240,7 @@ class TradingBot:
         self.priority: dict[str, float] = {}  # 오늘 매수 우선순위 (작을수록 먼저)
         self.halted = ""  # 이번 매매 중 거래 중단(서킷브레이커 등)으로 거부된 사유
         self.failed: list[str] = []  # 이번 매매에서 데이터 조회 실패로 판단 못 한 종목
+        self.cut_now: set[str] = set()  # 오늘 상황 판단 손절로 팔 종목
         self.no_entry: set[str] = set()  # 보유 신호지만 새로 사기엔 늦은 종목 (strategy.entry_ok)
         self.settle_wait = 5  # 주문 응답이 끊겼을 때 현금 변화를 확인하기 전 기다리는 시간(초)
         self.unaffordable: list[str] = []  # 이번 매매에서 현금이 모자라 못 산 종목 (보고용)
@@ -428,7 +432,7 @@ class TradingBot:
                 df = self._strategy_frame(sym, sl.strategy, upto_today=True, mkt=mkt)
                 if df is not None and len(df) >= sl.strategy.warmup:
                     try:
-                        out = sl.strategy.outlook(df)
+                        out = sl.strategy.outlook(df, self._held(sl, sym, df))
                     except Exception:
                         log.exception("%s 전망 계산 실패", sym)
                 holdings.append((self.label_of(sym), chg, out))
@@ -694,7 +698,8 @@ class TradingBot:
             return False
         self.state.orders += 1
         if res.ok:
-            self.ledger(sleeve)[symbol] = {"qty": res.qty, "price": price, "ref": price}
+            self.ledger(sleeve)[symbol] = {"qty": res.qty, "price": price, "ref": price,
+                                            "day": self.state.date}
             self.state.trades_today.append({"side": "buy", "symbol": symbol, "qty": res.qty, "buy": price,
                                             "reason": reason})
             why = f"이유: {esc(reason)}\n" if reason else ""
@@ -707,11 +712,22 @@ class TradingBot:
         return res.ok
 
     # ---------- 매매 로직 ----------
+    def _held(self, sleeve: Sleeve, sym: str, df: pd.DataFrame) -> tuple | None:
+        """(산 가격, 산 날). 산 날이 없는 예전 장부는 그 가격에 거래된 가장 최근 날로 채운다."""
+        h = self.ledger(sleeve).get(sym)
+        if not h:
+            return None
+        if "day" not in h:
+            hit = df.index[(df["low"] <= h["price"]) & (h["price"] <= df["high"])]
+            h["day"] = str((hit[-1] if len(hit) else df.index[-1]).date())
+            self.state.save()
+        return h["price"], h["day"]
+
     def signals_for_today(self, sleeve: Sleeve, today: pd.Timestamp) -> tuple[dict[str, int], bool]:
         """(종목별 목표 포지션, 오늘 거래일 여부). 오늘 일봉이 하나라도 있으면 거래일."""
         strategy = sleeve.strategy
         targets, trading_day = {}, False
-        self.failed, self.no_entry = [], set()
+        self.failed, self.no_entry, self.cut_now = [], set(), set()
         symbols = list(sleeve.symbols) + [s for s in self.ledger(sleeve) if s not in sleeve.symbols]
         mkt = None
         if getattr(strategy, "guard", 0):  # 상황 판단 손절: 시장(코스피200 추종) 흐름과 비교
@@ -749,9 +765,24 @@ class TradingBot:
                 log.warning("%s: 데이터 부족 (%d봉)", sym, len(past))
                 targets[sym] = 0
             else:
-                targets[sym] = int(strategy.signals(past).iloc[-1])
+                held = self._held(sleeve, sym, past)
+                waiting = False
+                if held and hasattr(strategy, "held_exit"):
+                    why = strategy.held_exit(past, *held).get("sell")
+                    targets[sym] = 0 if why else 1
+                    if why and why != "overbought":
+                        self.cut_now.add(sym)
+                else:
+                    targets[sym] = int(strategy.signals(past).iloc[-1])
+                    if sym in self.state.cuts and hasattr(strategy, "rearmed"):
+                        if strategy.rearmed(past, self.state.cuts[sym]):
+                            del self.state.cuts[sym]
+                        else:
+                            targets[sym], waiting = 0, True
                 try:
-                    self.reasons[sym] = getattr(strategy, "explain", lambda *_: "")(past, targets[sym])
+                    self.reasons[sym] = getattr(strategy, "explain", lambda *_: "")(past, targets[sym], held)
+                    if waiting:
+                        self.reasons[sym] = f"{self.state.cuts[sym]} 손절 → RSI 회복 뒤 새 과매도 신호 대기"
                     if hasattr(strategy, "entry_ok") and not bool(strategy.entry_ok(past).iloc[-1]):
                         self.no_entry.add(sym)
                     if hasattr(strategy, "priority_series"):
@@ -855,7 +886,9 @@ class TradingBot:
                 break
             if target == 0 and sym in self.ledger(sleeve):
                 why = self.reasons.get(sym) or ("후보 종목에서 제외" if sym not in sleeve.symbols else "")
-                self._sell(sleeve, sym, acc, f"{reason}: {why}" if why else reason)
+                if self._sell(sleeve, sym, acc, f"{reason}: {why}" if why else reason) and sym in self.cut_now:
+                    self.state.cuts[sym] = self.state.date
+                    self.state.save()
         acc = self.broker.account()
         # 매수는 우선순위 순 (rsi: RSI 낮은 종목부터). 같으면 후보 목록 순서
         for sym, target in sorted(targets.items(), key=lambda kv: self.priority.get(kv[0], 0.0)):

@@ -220,7 +220,7 @@ def cmd_market(args) -> int:
 def cmd_audit(args) -> int:
     from . import audit
     bot_args = build_parser().parse_args(service_argv())
-    print(audit.history_report())
+    print(audit.history_report(), flush=True)
     if args.history_only:
         return 0
     broker, _ = make_api_broker("namuh", require_account=False)

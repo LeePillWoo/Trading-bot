@@ -1,9 +1,8 @@
 """전체 점검: 실제 거래내역 분석 + 지금 전략의 재검증. 조회만 하고 주문은 내지 않는다.
 
-전략 재검증은 '과거에 우연히 잘 맞은 설정'을 고르지 않도록 네 가지로 본다.
-- 전반 / 후반으로 나눈 성적 (한쪽에서만 좋으면 우연)
+전략 재검증은 '과거에 우연히 잘 맞은 설정'을 고르지 않도록 여러 조건에서 본다.
+- 급등장(2025~2026.6) 전 / 급등장 / 그 뒤로 나눈 성적 (한 구간에서만 좋으면 우연)
 - 지금 후보와 겹치지 않는 다른 종목 20개 (고를 때 쓰지 않은 종목)
-- 40종목에서 무작위로 뽑은 묶음 여러 개
 - 실제 계좌 크기 (1주 단위, 시장가 증거금 1.3배)
 지금 후보는 '오늘 기준 대형주'라 모든 수익률이 실제보다 좋게 나온다. 설정끼리의 비교로만 쓴다.
 """
@@ -11,7 +10,6 @@ from __future__ import annotations
 
 import json
 import pickle
-import random
 import re
 import time
 from collections import defaultdict
@@ -101,6 +99,8 @@ def history_report(log_dir: str = "logs", state_glob: str = "bot_state_api_*.jso
             lines.append(f"보유중 {o['day'][5:]} {o['name'][:7]} {o['price']:,.0f} × {o['qty']} · {o['reason'][:46]}")
     for f in sorted(Path(".").glob(state_glob)):
         st = json.loads(f.read_text())
+        if not any((st.get("holdings") or {}).values()) and not st.get("realized_total"):
+            continue  # 거래한 적 없는 계좌(모의투자 등)
         led = {s: h["qty"] for sl in (st.get("holdings") or {}).values() for s, h in sl.items()}
         logged = {s: sum(o["qty"] for o in v) for s, v in open_lots.items()}
         lines.append(f"장부 {led} · 누적 실현 {st.get('realized_total', 0):+,.0f}원 · 일시정지 {st.get('paused')}")
@@ -126,23 +126,29 @@ def history_report(log_dir: str = "logs", state_glob: str = "bot_state_api_*.jso
 def variants(params: dict) -> list[tuple[str, str, dict]]:
     """(이름, 전략, 파라미터). 지금 설정에서 한 가지씩만 바꾼다."""
     v = [("현재", "rsi", dict(params))]
-    for name, change in [("손절끔", {"guard": 0}), ("손절10", {"guard": 0.10}), ("손절20", {"guard": 0.20}),
-                         ("수급무시", {"flow": 0}), ("RSI25↓", {"oversold": 25}), ("RSI35↓", {"oversold": 35}),
-                         ("매도60", {"overbought": 60}), ("매도80", {"overbought": 80}),
-                         ("늦은매수X", {"entry_max": 45})]:
+    for name, change in [("손절끔", {"guard": 0}), ("손절20", {"guard": 0.20}), ("손절25만", {"guard": 0.25}),
+                         ("늦은매수X", {"entry_max": 45}), ("손절끔+늦은X", {"guard": 0, "entry_max": 45})]:
         v.append((name, "rsi", {**params, **change}))
-    return v + [("추세sma", "sma", {}), ("돌파", "breakout", {}), ("월모멘텀", "dual_momentum", {"top_n": 5}),
-                ("월모멘+필터", "dual_momentum", {"top_n": 5, "market_ma": 120})]
+    return v + [("월모멘+필터", "dual_momentum", {"top_n": 5, "market_ma": 120})]
 
 
 def _period(eq: pd.Series) -> tuple[float, float]:
     return float(eq.iloc[-1] / eq.iloc[0] - 1), float((eq / eq.cummax() - 1).min())
 
 
+RALLY = ("2025-01-01", "2026-06-30")  # 코스피가 몇 배로 오른 구간
+
+
+def _eras(eq: pd.Series) -> list[float]:
+    """급등장 전 / 급등장 / 그 뒤 수익률."""
+    cuts = [eq[:RALLY[0]], eq[RALLY[0]:RALLY[1]], eq[RALLY[1]:]]
+    return [float(x.iloc[-1] / x.iloc[0] - 1) if len(x) > 1 else 0.0 for x in cuts]
+
+
 def evaluate(data: dict, name: str, params: dict, risk: RiskConfig, cash: float = 1e7) -> dict:
     res = run_backtest(data, make_strategy(name, **params), cash=cash, risk=risk, slippage=0.001)
-    eq, mid = res.equity, len(res.equity) // 2
-    return {"all": _period(eq), "h1": _period(eq.iloc[:mid + 1]), "h2": _period(eq.iloc[mid:]),
+    eq = res.equity
+    return {"all": _period(eq), "eras": _eras(eq),
             "n": len([t for t in res.trades if t.exit_price is not None]), "eq": eq, "bench": res.benchmark}
 
 
@@ -184,30 +190,20 @@ def strategy_report(broker, symbols: list[str], strategy: str, params: dict, max
     cur, oth = ({s: data[s] for s in group if s in data} for group in (symbols, other))
     risk = RiskConfig(max_position_pct=max_position, stop_loss_pct=0)
     live = RiskConfig(max_position_pct=max_position, stop_loss_pct=0, max_single_pct=max_single, order_margin=1.3)
-    rng, pool = random.Random(7), sorted(data)
-    subsets = [rng.sample(pool, min(20, len(pool))) for _ in range(5)]
     first = next(iter(cur.values())).index
-    print(f"{first[0].date()} ~ {first[-1].date()} · 지금 후보 {len(cur)} · 다른 종목 {len(oth)}")
-    print("수익률%/최대낙폭% (거래수) · 묶음=무작위 5묶음 중 '현재'보다 나은 수")
-    print("설정 | 지금후보 | 전반 | 후반 | 다른종목 | 35만원 | 묶음")
-    base_sub, f = None, lambda x: f"{x[0] * 100:.0f}/{x[1] * 100:.0f}"
-    rows = variants(params) if strategy == "rsi" else [("현재", strategy, params), *variants({})]
-    bench = {}
-    for label, name, p in rows:
+    print(f"{first[0].date()} ~ {first[-1].date()} · 지금 후보 {len(cur)} · 다른 종목 {len(oth)} (3~5분 걸립니다)")
+    print("수익률%/최대낙폭% · 급등전=~24.12, 급등=25.1~26.6, 이후=26.7~")
+    print("설정 | 지금후보 | 급등전 | 급등 | 이후 | 다른종목 | 급등전 | 급등 | 이후 | 35만원", flush=True)
+
+    def row(label, a, o, live_cell="-"):
+        cells = [f"{x[0][0] * 100:.0f}/{x[0][1] * 100:.0f} | " + " | ".join(f"{e * 100:.0f}" for e in x[1]) for x in (a, o)]
+        print(f"{label} | {cells[0]} | {cells[1]} | {live_cell}", flush=True)
+
+    bench = None
+    for label, name, p in (variants(params) if strategy == "rsi" else [("현재", strategy, params), *variants({})[1:]]):
         a, o = evaluate(cur, name, p, risk), evaluate(oth, name, p, risk)
-        lv = evaluate(cur, name, p, live, live_cash)
-        subs = [evaluate({s: data[s] for s in ss}, name, p, risk)["all"][0] for ss in subsets]
-        base_sub = base_sub or subs
-        better = "-" if label == "현재" else f"{sum(x > y for x, y in zip(subs, base_sub))}/5"
-        print(f"{label} | {f(a['all'])} ({a['n']}) | {f(a['h1'])} | {f(a['h2'])} | {f(o['all'])} | {f(lv['all'])} | {better}",
-              flush=True)
-        if label == "현재":
-            bench = {"a": a, "o": o}
-    for label, w in (("단순보유", 0.0), ("보유반+현재반", 0.5)):
-        out = []
-        for r in (bench["a"], bench["o"]):
-            eq = w * r["eq"] / r["eq"].iloc[0] + (1 - w) * r["bench"] / r["bench"].iloc[0]
-            mid = len(eq) // 2
-            out.append((_period(eq), _period(eq.iloc[:mid + 1]), _period(eq.iloc[mid:])))
-        (a, h1, h2), (o, _, _) = out
-        print(f"{label} | {f(a)} | {f(h1)} | {f(h2)} | {f(o)} | - | -")
+        lv = evaluate(cur, name, p, live, live_cash)["all"]
+        row(label, (a["all"], a["eras"]), (o["all"], o["eras"]), f"{lv[0] * 100:.0f}/{lv[1] * 100:.0f}")
+        bench = bench or (a["bench"], o["bench"])
+    row("단순보유", *((_period(x), _eras(x)) for x in bench))
+    print("===== 끝 =====")

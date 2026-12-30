@@ -187,7 +187,7 @@ def test_explain_reasons():
     assert sig == 1 and "과매도(30 아래)" in text and "어제 RSI" in text
     up = pd.Series([100 + k * 2 for k in range(60)], index=idx, dtype=float)
     df_up = pd.DataFrame({"open": up, "high": up, "low": up, "close": up, "volume": 1.0})
-    assert "과매수" in rsi.explain(df_up, 0)
+    assert "과매수" in rsi.explain(df_up, 0, (float(up.iloc[-5]), idx[-5]))
     assert "20일 최고가 돌파" in make_strategy("breakout").explain(df_up, 1)
     assert "상승 추세" in make_strategy("sma").explain(df_up, 1)
 
@@ -289,50 +289,78 @@ def _guard_df(stock_moves, mkt_moves, flow):
                          "mkt": mk, "foreign": flow, "institution": 0.0})
 
 
+def _bought(df):
+    """과매도 신호(40번째 봉) 다음 날, 신호일 종가에 샀다고 본다."""
+    return float(df["close"].iloc[40]), df.index[41]
+
+
 def test_rsi_guard_cuts_when_thesis_fails():
     from trading_bot.strategy import make_strategy
     rsi = make_strategy("rsi", guard=0.1)
-    # 신호 뒤 종목만 -15% (시장 보합), 큰손 순매도 → 손절
+    # 산 뒤 종목만 -14% (시장 보합), 큰손 순매도 → 손절
     df = _guard_df([-0.03] * 5, [0.0] * 5, flow=-1000.0)
-    sig = rsi.signals(df)
-    assert sig.iloc[40] == 1 and sig.iloc[-1] == 0
-    cut_day = sig[sig.diff() == -1].index[0]
-    assert "큰손 이탈" in rsi.explain(df.loc[:cut_day], 0)
+    held = _bought(df)
+    assert rsi.held_exit(df, *held)["sell"] == "flow"
+    assert "큰손 이탈" in rsi.explain(df, 0, held) and rsi.outlook(df, held)["sell_tomorrow"]
+    # 큰손이 사들여도 시장보다 훨씬 더 빠졌으면 손절
+    assert rsi.held_exit(_guard_df([-0.03] * 5, [0.0] * 5, flow=1000.0), *held)["sell"] == "relative"
     # 손절 기능을 끄면 계속 보유
-    assert make_strategy("rsi").signals(df).iloc[-1] == 1
+    assert "sell" not in make_strategy("rsi").held_exit(df, *held)
 
 
 def test_rsi_guard_holds_through_market_wide_dip_with_buying():
     from trading_bot.strategy import make_strategy
     rsi = make_strategy("rsi", guard=0.1)
-    # 시장도 같이 -15%, 큰손 순매수 → 일시적 하락으로 보고 보유
     df = _guard_df([-0.03] * 5, [-0.03] * 5, flow=+1000.0)
-    assert rsi.signals(df).iloc[-1] == 1
-    assert "일시적 하락으로 보고 보유" in rsi.explain(df, 1)
-    # 시장과 같이 빠졌어도 큰손이 팔면 → 손절
-    assert rsi.signals(_guard_df([-0.03] * 5, [-0.03] * 5, flow=-1000.0)).iloc[-1] == 0
+    held = _bought(df)
+    assert "sell" not in rsi.held_exit(df, *held)
+    assert "일시적 하락으로 보고 보유" in rsi.explain(df, 1, held)
+    assert rsi.held_exit(_guard_df([-0.03] * 5, [-0.03] * 5, flow=-1000.0), *held)["sell"] == "flow"
 
 
-def test_rsi_guard_floor_and_no_immediate_reentry():
+def test_rsi_guard_floor_and_rearm():
     from trading_bot.strategy import make_strategy
     rsi = make_strategy("rsi", guard=0.1, floor=0.25)
-    # 시장도 같이 폭락, 큰손 매수여도 -30% 면 최후 안전장치로 매도
     df = _guard_df([-0.06] * 5 + [0.0] * 5, [-0.06] * 5 + [0.0] * 5, flow=+1000.0)
-    sig = rsi.signals(df)
-    assert sig.iloc[-1] == 0  # 손절 뒤 RSI 가 아직 낮아도 바로 다시 사지 않음
-    assert "최후 안전장치" in rsi.explain(df.loc[:sig[sig.diff() == -1].index[0]], 0)
+    assert rsi.held_exit(df, *_bought(df))["sell"] == "floor"
+    cut_day = df.index[46]
+    assert not rsi.rearmed(df, cut_day)  # RSI 가 아직 낮음 → 다시 사지 않음
+    back = _guard_df([-0.06] * 5 + [0.05] * 8, [0.0] * 13, flow=0.0)
+    assert not rsi.rearmed(back, cut_day)  # 회복만 했고 새 과매도는 아직
+    again = _guard_df([-0.06] * 5 + [0.05] * 8 + [-0.08] * 6, [0.0] * 19, flow=0.0)
+    assert rsi.rearmed(again, cut_day)
 
 
-def test_rsi_guard_reason_survives_after_cut_day():
-    """손절 판단이 어제가 아니라 며칠 전 봉에서 났어도 (예: 기능을 늦게 켠 경우) 매도 이유에 손절 근거가 나와야 한다."""
+def test_backtest_guard_uses_purchase_price():
     from trading_bot.strategy import make_strategy
-    rsi = make_strategy("rsi", guard=0.1)
-    # 신호 뒤 -15% 급락(큰손 순매도) → 손절 조건, 그 뒤 사흘 더 횡보. RSI 는 여전히 낮아 재진입 안 함
-    df = _guard_df([-0.03] * 5 + [0.0] * 3, [0.0] * 8, flow=-1000.0)
-    sig = rsi.signals(df)
-    assert sig.iloc[-1] == 0 and sig.iloc[-4] == 0  # 사흘 전에 이미 0
-    text = rsi.explain(df, 0)
-    assert "상황 판단 손절" in text and "큰손 이탈" in text and "종가 기준 판단" in text and "재매수는 RSI 50" in text
+    risk = RiskConfig(max_position_pct=1.0, stop_loss_pct=0)
+    df = _guard_df([0.0] + [-0.03] * 6 + [0.0] * 3, [0.0] * 10, flow=-1000.0)
+    r = run_backtest({"A": df}, make_strategy("rsi", guard=0.1), risk=risk)
+    assert len(r.trades) == 1 and r.trades[0].reason.startswith("손절")  # 손절 뒤 바로 되사지 않음
+    r = run_backtest({"A": df}, make_strategy("rsi"), risk=risk)
+    assert r.trades[0].exit_date is None
+
+
+def test_held_stock_does_not_flip_when_the_data_window_slides(tmp_path):
+    """2026-12 카카오: 데이터 기간이 하루 밀릴 때마다 과거 신호가 달라져 샀다 팔았다 반복한 문제."""
+    import numpy as np
+    from trading_bot.strategy import make_strategy
+    rng = np.random.default_rng(3)
+    idx = pd.bdate_range("2024-01-01", periods=700)
+    c = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.02, 700))), index=idx)
+    df = pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c, "volume": 1.0,
+                       "foreign": -1.0, "institution": 0.0, "mkt": 100.0})
+    rsi = make_strategy("rsi", guard=0.15, flow=1)
+    changes = 0
+    for buy in range(520, 690, 10):
+        held, prev = (float(c.iloc[buy]), idx[buy]), None
+        for end in range(buy + 1, 700):
+            sell = "sell" in rsi.held_exit(df.iloc[max(0, end - 265):end], *held)
+            if prev:
+                assert sell  # 한 번 매도 판단이 나면 되돌아가지 않는다
+            changes += sell and not prev
+            prev = sell
+    assert changes > 0
 
 
 def test_entry_max_skips_stale_signals_but_keeps_holdings():
@@ -341,3 +369,26 @@ def test_entry_max_skips_stale_signals_but_keeps_holdings():
     assert bool(make_strategy("rsi", entry_max=45).entry_ok(df).iloc[-1])
     assert not bool(make_strategy("rsi", entry_max=10).entry_ok(df).iloc[-1])
     assert bool(make_strategy("rsi").entry_ok(df).iloc[-1])
+
+
+def test_live_guard_cut_is_not_rebought_and_old_ledger_gets_a_day(tmp_path):
+    from trading_bot.strategy import make_strategy
+    df = _guard_df([-0.03] * 6 + [0.0] * 3, [0.0] * 9, flow=-1000.0)
+    ohlcv = df[["open", "high", "low", "close", "volume", "foreign", "institution"]]
+    mkt = ohlcv.assign(close=df["mkt"])
+    broker = PaperBroker(cash=1_000_000, prices={}, commission=0, sell_tax=0)
+    bot = TradingBot(broker, make_strategy("rsi", guard=0.1, flow=1),
+                     BotConfig(symbols=["A"], risk=RiskConfig(max_position_pct=1.0, stop_loss_pct=0, max_daily_loss_pct=0)),
+                     state_path=tmp_path / "s.json")
+    bot.notifier.send = lambda *a, **k: None
+    held = []
+    for k in range(41, len(df)):  # 신호 다음 날부터 하루씩 실제처럼 진행
+        broker.prices = {"A": ohlcv.iloc[:k + 1], "069500": mkt.iloc[:k + 1]}
+        d = df.index[k]
+        bot.step(datetime(d.year, d.month, d.day, 9, 10, tzinfo=KST))
+        held.append("A" in broker.positions)
+        if k == 41:
+            del bot.ledger(bot.sleeves[0])["A"]["day"]  # 예전 장부 흉내
+    assert held[0] and not held[-1]
+    assert held == sorted(held, reverse=True)  # 한 번 팔면 되사지 않는다
+    assert list(bot.state.cuts) == ["A"]
