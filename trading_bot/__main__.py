@@ -116,6 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("telegram-setup", help="텔레그램 봇 연결 확인 및 chat_id 찾기")
     mk = sub.add_parser("market", help="시장 점검: 후보 종목 최근 흐름과 봇이 지금 살지/안 살지 (조회만)")
     mk.add_argument("--symbols", nargs="+", help="생략하면 .env 의 BOT_ARGS 종목")
+    au = sub.add_parser("audit", help="전체 점검: 실제 거래내역 분석 + 지금 전략 재검증 (조회만)")
+    au.add_argument("--history-only", action="store_true", help="거래내역만 (API 호출 없음)")
 
     acc = sub.add_parser("accounts", help="나무증권 계좌 목록과 사용 가능 환경 확인")
     acc.set_defaults(api="namuh")
@@ -212,6 +214,18 @@ def cmd_market(args) -> int:
         names = {}
     print(f"전략 {strategy.name} {' '.join(bot_args.param)}\n")
     print(market_report(broker, symbols, strategy, names))
+    return 0
+
+
+def cmd_audit(args) -> int:
+    from . import audit
+    bot_args = build_parser().parse_args(service_argv())
+    print(audit.history_report())
+    if args.history_only:
+        return 0
+    broker, _ = make_api_broker("namuh", require_account=False)
+    audit.strategy_report(broker, bot_args.symbols, bot_args.strategy, parse_params(bot_args.param),
+                          bot_args.max_position, bot_args.max_single)
     return 0
 
 
@@ -362,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
         return Wizard().run()
     if args.command == "telegram-setup":
         return cmd_telegram_setup()
+    if args.command == "audit":
+        return cmd_audit(args)
     if args.command == "market":
         return cmd_market(args)
 

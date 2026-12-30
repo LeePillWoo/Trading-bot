@@ -105,6 +105,8 @@ class RiskConfig:
     max_daily_loss_pct: float = 0.03
     # 소액 계좌용: 종목 몫으로 1주도 못 살 때, 1주 가격이 총자산의 이 비율 이하이고 현금이 있으면 1주는 산다 (0 이면 끔)
     max_single_pct: float = 0.0
+    # 백테스트용: 시장가 매수 증거금 배수. 증권사는 상한가 기준으로 잡으므로 실제 계좌는 1.3 (0 이면 무시)
+    order_margin: float = 0.0
 
 
 @dataclass

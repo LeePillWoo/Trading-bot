@@ -237,6 +237,7 @@ class TradingBot:
         self.priority: dict[str, float] = {}  # 오늘 매수 우선순위 (작을수록 먼저)
         self.halted = ""  # 이번 매매 중 거래 중단(서킷브레이커 등)으로 거부된 사유
         self.failed: list[str] = []  # 이번 매매에서 데이터 조회 실패로 판단 못 한 종목
+        self.no_entry: set[str] = set()  # 보유 신호지만 새로 사기엔 늦은 종목 (strategy.entry_ok)
         self.settle_wait = 5  # 주문 응답이 끊겼을 때 현금 변화를 확인하기 전 기다리는 시간(초)
         self.unaffordable: list[str] = []  # 이번 매매에서 현금이 모자라 못 산 종목 (보고용)
         if scalp_cfg and scalp_cfg.budget_pct > 0:
@@ -710,7 +711,7 @@ class TradingBot:
         """(종목별 목표 포지션, 오늘 거래일 여부). 오늘 일봉이 하나라도 있으면 거래일."""
         strategy = sleeve.strategy
         targets, trading_day = {}, False
-        self.failed = []
+        self.failed, self.no_entry = [], set()
         symbols = list(sleeve.symbols) + [s for s in self.ledger(sleeve) if s not in sleeve.symbols]
         mkt = None
         if getattr(strategy, "guard", 0):  # 상황 판단 손절: 시장(코스피200 추종) 흐름과 비교
@@ -751,6 +752,8 @@ class TradingBot:
                 targets[sym] = int(strategy.signals(past).iloc[-1])
                 try:
                     self.reasons[sym] = getattr(strategy, "explain", lambda *_: "")(past, targets[sym])
+                    if hasattr(strategy, "entry_ok") and not bool(strategy.entry_ok(past).iloc[-1]):
+                        self.no_entry.add(sym)
                     if hasattr(strategy, "priority_series"):
                         self.priority[sym] = float(strategy.priority_series(past).iloc[-1])
                 except Exception:
@@ -858,6 +861,8 @@ class TradingBot:
         for sym, target in sorted(targets.items(), key=lambda kv: self.priority.get(kv[0], 0.0)):
             if self.halted:
                 break  # 거래 중단 중: 나머지 종목도 거부되므로 더 시도하지 않음
+            if sym in self.no_entry:
+                continue
             if target == 1 and sym not in self.ledger(sleeve) and sleeve.key(sym) not in self.state.blocked:
                 equity, cash = self.budget(sleeve, acc)
                 if self._buy(sleeve, sym, equity, cash, weight, self.reasons.get(sym, "")):

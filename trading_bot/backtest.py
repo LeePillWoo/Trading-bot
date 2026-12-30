@@ -87,6 +87,8 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
     signals = {s: strategy.signals(df) for s, df in data.items()}
     prio_fn = getattr(strategy, "priority_series", None)
     prios = {s: prio_fn(df) for s, df in data.items()} if prio_fn else {}
+    entry_fn = getattr(strategy, "entry_ok", None)
+    entry_ok = {s: entry_fn(df) for s, df in data.items()} if entry_fn else {}
     prio_at: dict[str, float] = {}  # 매수 대기 종목의 우선순위 (결정한 날 기준, 작을수록 먼저)
     dates = sorted(set().union(*(df.index for df in data.values())))
 
@@ -113,6 +115,11 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
                 t.exit_date, t.exit_price, t.reason = date, open_price, action.split(":", 1)[1]
             elif action == "buy" and sym not in positions:
                 qty = position_size(prev_equity, cash, open_price, risk, commission)
+                if qty <= 0 and risk.max_single_pct and \
+                        open_price * (1 + commission) <= min(cash, prev_equity * risk.max_single_pct):
+                    qty = 1
+                if risk.order_margin:
+                    qty = min(qty, int(cash // (last_close.get(sym, open_price) * risk.order_margin)))
                 if qty > 0:
                     cash -= open_price * qty * (1 + commission)
                     t = Trade(sym, date, open_price, qty)
@@ -136,7 +143,7 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
                     blocked.add(sym)
                 elif target == 0:
                     pending[sym] = "sell:신호"
-            elif target == 1 and sym not in blocked:
+            elif target == 1 and sym not in blocked and (sym not in entry_ok or bool(entry_ok[sym].at[date])):
                 pending[sym] = "buy"
                 if sym in prios:
                     prio_at[sym] = float(prios[sym].at[date])

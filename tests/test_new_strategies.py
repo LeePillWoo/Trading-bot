@@ -333,3 +333,11 @@ def test_rsi_guard_reason_survives_after_cut_day():
     assert sig.iloc[-1] == 0 and sig.iloc[-4] == 0  # 사흘 전에 이미 0
     text = rsi.explain(df, 0)
     assert "상황 판단 손절" in text and "큰손 이탈" in text and "종가 기준 판단" in text and "재매수는 RSI 50" in text
+
+
+def test_entry_max_skips_stale_signals_but_keeps_holdings():
+    from trading_bot.strategy import make_strategy
+    df = _oversold(True)  # 마지막 날 RSI 12 → 신규 매수 가능
+    assert bool(make_strategy("rsi", entry_max=45).entry_ok(df).iloc[-1])
+    assert not bool(make_strategy("rsi", entry_max=10).entry_ok(df).iloc[-1])
+    assert bool(make_strategy("rsi").entry_ok(df).iloc[-1])

@@ -39,6 +39,10 @@ class Strategy:
         기본은 모두 같음 = 후보 목록 순서."""
         return pd.Series(0.0, index=df.index)
 
+    def entry_ok(self, df: pd.DataFrame) -> pd.Series:
+        """보유 신호(1)인 종목을 지금 새로 사도 되는지. False 면 이미 보유 중일 때만 유지한다."""
+        return pd.Series(True, index=df.index)
+
     def outlook(self, df: pd.DataFrame) -> dict:
         """보유 종목 전망 (마감 보고 총평용). 마지막 봉까지 반영해 '다음 장 아침에 팔 것인지' 등을 돌려준다.
         키: sell_tomorrow(bool), why(str), rsi(float), room(손절선까지 여유, 비율) — 전략마다 있는 것만."""
@@ -98,13 +102,16 @@ class RsiStrategy(Strategy):
     REARM = 50  # 손절 후 재진입 허용 RSI
 
     def __init__(self, period: int = 14, oversold: float = 30, overbought: float = 70,
-                 rank: int = 1, flow: int = 0, flow_days: int = 5, guard: float = 0.0, floor: float = 0.25):
+                 rank: int = 1, flow: int = 0, flow_days: int = 5, guard: float = 0.0, floor: float = 0.25,
+                 entry_max: float = 100):
         self.period, self.oversold, self.overbought = period, oversold, overbought
         self.warmup = period + 1
         # 매수 우선순위: rank=1 이면 RSI 낮은(많이 빠진) 종목부터. flow=1 이면 최근 flow_days 일
         # 외국인+기관(연기금 포함) 순매수가 플러스인 종목을 먼저, 그 안에서 RSI 낮은 순.
         self.rank, self.flow, self.flow_days = rank, flow, flow_days
         self.guard, self.floor = guard, floor
+        # 새로 살 때의 RSI 상한. 몇 달 전 과매도 신호가 아직 살아 있어도 이미 반등한 종목은 사지 않는다 (100 이면 끔)
+        self.entry_max = entry_max
         self.needs_flow = bool(flow or guard)
 
     def flow_sum(self, df: pd.DataFrame) -> pd.Series:
@@ -127,6 +134,9 @@ class RsiStrategy(Strategy):
         loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
         rs = gain / loss
         return 100 - 100 / (1 + rs)
+
+    def entry_ok(self, df: pd.DataFrame) -> pd.Series:
+        return self.rsi(df["close"], self.period).fillna(100.0) <= self.entry_max
 
     def _walk(self, df: pd.DataFrame) -> tuple[list[int], dict]:
         """봉마다 보유 상태를 계산. 마지막 봉의 판단 근거(info)도 같이 돌려준다 (보고용)."""
