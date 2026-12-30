@@ -265,10 +265,10 @@ def test_names_shown_with_codes(tmp_path):
     bot.names.update({"011200": "HMM", "032640": "LG유플러스", "082210": "옵트론텍"})
     bot.step(AM)
     joined = "\n".join(rec.messages)
-    assert "매수 주문 HMM(011200)" in joined and "🟢 LG유플러스(032640) — 보유" in joined
+    assert "매수 주문 HMM(011200)" in joined and "LG유플러스(032640) 5000주" in joined
     bot.handle_command("/report")
     assert "옵트론텍(082210) 90주" in rec.messages[-1] and "HMM(011200) " in rec.messages[-1]
-    assert "종목 HMM(011200), LG유플러스(032640)" in rec.messages[-1]
+    assert "종목 HMM(011200), LG유플러스(032640)" in bot.describe()
 
 
 def test_partial_sell_keeps_remainder_in_ledger(tmp_path):

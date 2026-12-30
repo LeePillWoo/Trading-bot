@@ -155,7 +155,8 @@ def test_flow_strategy_report_and_missing_flow(tmp_path):
     bot.step(AM)
     assert "A" in broker.positions
     report = next(m for m in rec.messages if "오늘의 매매 완료" in m)
-    assert "외국인 +500주 · 기관 +250주" in report
+    assert "외국인+기관 +750주" in report  # 산 이유에만 나오고, 후보 전체 수급 목록은 없다
+    assert "순매수)" not in report
 
     # 수급 데이터가 없으면 신규 매수하지 않고 알림
     broker2 = PaperBroker(cash=1_000_000, prices={"A": df.drop(columns=["foreign", "institution"])},

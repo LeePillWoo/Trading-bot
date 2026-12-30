@@ -201,15 +201,6 @@ class BotState:
         os.replace(tmp, self.path)
 
 
-def flow_note(df: pd.DataFrame, days: int = 5) -> str:
-    """최근 days 일 외국인/기관 순매수 요약."""
-    recent = df.tail(days)
-    if recent.empty or "foreign" not in recent or recent["foreign"].isna().all():
-        return "수급 데이터 없음"
-    f, i = recent["foreign"].sum(), recent["institution"].sum()
-    return f"외국인 {f:+,.0f}주 · 기관 {i:+,.0f}주"
-
-
 class TradingBot:
     def __init__(self, broker: Broker, strategy: Strategy | list[Sleeve], config: BotConfig,
                  state_path: str | Path = "bot_state.json", trade_time: dtime = dtime(9, 5),
@@ -235,7 +226,6 @@ class TradingBot:
         self.label = label
         self._last_errors: dict[str, float] = {}
         self._prev_closes: dict[str, tuple] = {}  # 종목 -> (날짜, 전일 종가) 하루 캐시
-        self.flow_notes: dict[str, str] = {}
         self.reasons: dict[str, str] = {}  # 오늘 판단에서 종목별 매수/매도 이유 (보고용)
         self.priority: dict[str, float] = {}  # 오늘 매수 우선순위 (작을수록 먼저)
         self.halted = ""  # 이번 매매 중 거래 중단(서킷브레이커 등)으로 거부된 사유
@@ -760,7 +750,6 @@ class TradingBot:
                     self.failed.append(sym)
                     continue
                 past = with_flow(past, flow)
-                self.flow_notes[sym] = flow_note(past)
             if len(past) < strategy.warmup:
                 log.warning("%s: 데이터 부족 (%d봉)", sym, len(past))
                 targets[sym] = 0
@@ -935,7 +924,6 @@ class TradingBot:
             return (f"📅 {b(f'{sleeve.tag}{title}')}\n보유: {', '.join(held)}\n"
                     + (f"{universe_note}\n" if universe_note else "")
                     + f"{i(f'최근 {strategy.lookback}거래일 수익률')}\n{note}")
-        self.flow_notes = {}
         targets, trading_day = self.signals_for_today(sleeve, today)
         if self.failed and self.state.data_tries < DATA_RETRIES:
             raise NotReady(f"데이터 조회 실패 {len(self.failed)}종목")
@@ -944,21 +932,17 @@ class TradingBot:
         if not targets:
             return f"⚠️ {esc(sleeve.tag)}데이터 조회 실패 — 다음에 재시도"
         self._apply_targets(sleeve, targets, self.cfg.risk.max_position_pct, "매도 신호")
-        lines = [f"📋 {b(f'{sleeve.tag}신호')}"]
-        held = self.ledger(sleeve)
-        for s, t in targets.items():
-            lines.append(f"{'🟢' if t else '⚪'} {esc(self.label_of(s))} — {'보유' if t else '미보유'}")
-            if s in held and self.reasons.get(s):  # 들고 있는 종목은 판단 근거(시장·수급 상황)도 표시
-                lines.append(f"   {i(self.reasons[s])}")
+        # 보고는 필수 정보만: 들고 있는 종목의 판단. 후보 전체의 신호·수급은 `python -m trading_bot market` 으로 본다
+        lines = []
+        bought = {t["symbol"] for t in self.state.trades_today if t["side"] == "buy"}  # 이유는 '오늘 매매'에 나온다
+        for s in self.ledger(sleeve):
+            if s not in bought and (why := self.reasons.get(s)):
+                lines.append(f"· {esc(self.label_of(s))} {i(why)}")
+        if lines:
+            lines.insert(0, f"📋 {b(f'{sleeve.tag}보유 판단')}")
         if self.failed:
             lines.append(f"⚠️ {i('조회 실패로 판단 못 한 종목')}: "
                          + ", ".join(esc(self.label_of(s)) for s in self.failed))
-        if self.unaffordable:
-            lines.append(f"💤 {i('현금 부족으로 못 산 종목')}: "
-                         + ", ".join(esc(self.label_of(s)) for s in self.unaffordable))
-        if self.flow_notes:
-            lines.append(i("수급 (최근 5일 순매수)"))
-            lines += [f"· {esc(self.label_of(s))} {esc(n)}" for s, n in self.flow_notes.items()]
         return "\n".join(lines)
 
     def rebalance(self, now: datetime) -> None:
@@ -1032,12 +1016,13 @@ class TradingBot:
                 log.exception("총평 생성 실패")
         except Exception as e:
             body = f"계좌 조회 실패: {esc(e)}"
-        return f"📊 {b('계좌 보고서')} · {kdate(datetime.now(KST))}\n{esc(self.describe())}\n\n{body}"
+        return f"📊 {b('계좌 보고서')} · {kdate(datetime.now(KST))}\n\n{body}"
 
     def describe(self) -> str:
         lines = [f"{sl.tag}전략 {sl.strategy.name}" + (f" 비중 {sl.weight:.0%}" if sl.name else "")
                  + (f" · 후보 코스피 시총 상위 {sl.universe_top} (매달 자동 갱신)" if sl.universe_top
-                    else f" · 종목 {', '.join(self.label_of(s) for s in sl.symbols)}")
+                    else f" · 종목 {', '.join(self.label_of(s) for s in sl.symbols)}" if len(sl.symbols) <= 5
+                    else f" · 후보 {len(sl.symbols)}종목")
                  for sl in self.sleeves]
         if self.watcher:
             lines.append(f"👀 {self.watcher.describe()} ({self.tick_sec}초마다)")

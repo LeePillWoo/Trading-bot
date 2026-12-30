@@ -216,7 +216,7 @@ def test_broker_buyable_quantity_is_authoritative(tmp_path):
     bot.step(MONDAY_0910)
     assert "A" not in broker.positions and "B" in broker.positions
     assert not any("오류" in m for m in sent)
-    assert any("현금 부족으로 못 산 종목: A" in m for m in sent)
+    assert any("매수 신호가 1종목 더 있었지만 현금이 모자라" in m for m in sent)
     # 증권사 가능 수량이 봇 계산보다 적으면 그 수량으로 줄여서 산다: B 90만원 몫 = 9000주, 상한가 기준 → 7692주
     assert broker.positions["B"].qty == 7692
 
@@ -231,3 +231,27 @@ def test_reports_end_with_comment(tmp_path):
     bot.step(datetime(2026, 10, 19, 15, 40, tzinfo=KST))  # 마감 보고
     assert "🌙" in sent[-1] and "💬 총평" in sent[-1] and "오늘 봇 손익" in sent[-1]
     assert "💬 총평" in strip_tags(bot.report_text())
+
+
+def test_morning_report_shows_only_essentials(tmp_path):
+    from trading_bot.fmt import strip_tags
+    from trading_bot.strategy import make_strategy
+    codes = [f"{k:06d}" for k in range(20)]
+    df = prices().assign(foreign=1.0, institution=2.0)
+    idx = pd.bdate_range("2026-01-01", "2026-10-19")
+    df = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": [100 + k % 2 for k in range(len(idx))],
+                       "volume": 1.0, "foreign": 1.0, "institution": 2.0}, index=idx)
+    broker = PaperBroker(cash=1000, prices={**{c: df for c in codes}, "069500": df}, commission=0, sell_tax=0)
+    from trading_bot.broker.base import Position
+    broker.positions["000003"] = Position("000003", 2, 100.0, 100.0)
+    bot = TradingBot(broker, make_strategy("rsi", guard=0.15, flow=1),
+                     BotConfig(symbols=codes, risk=RiskConfig(stop_loss_pct=0)), state_path=tmp_path / "s.json")
+    bot.state.holdings = {"": {"000003": {"qty": 2, "price": 100.0, "day": "2026-10-12"}}}
+    sent = []
+    bot.notifier.send = lambda text, html=False: sent.append(strip_tags(text))
+    bot.step(MONDAY_0910)
+    report = sent[-1]
+    assert "보유 · 어제 RSI" in report and "000003" in report
+    assert "000004" not in report and "외국인" not in report  # 안 가진 후보와 수급 목록은 빼고
+    assert "후보 20종목" in bot.describe() and "000004" not in bot.report_text()
+    print(report)

@@ -227,9 +227,9 @@ class RsiStrategy(Strategy):
                 return f"과매수: {_md(info['date'])} RSI {info['rsi']:.0f} ({self.overbought:g} 위) → 차익 실현"
             if why:
                 return f"상황 판단 손절: {self.CUT_TEXT[why]} · {self.guard_note(info)}"
-            text = f"어제 RSI {now:.0f} ({self.overbought:g} 넘으면 매도) · {self.guard_note(info)}"
-            if self.guard and info["drop"] <= -self.guard:
-                text += " → 시장과 같이 빠졌고 큰손 매수 중: 일시적 하락으로 보고 보유"
+            text = f"보유 · 어제 RSI {now:.0f} ({self.overbought:g} 넘으면 매도)"
+            if self.guard and info["drop"] <= -self.guard:  # 손절 검토 구간에 들어왔을 때만 시장·수급 근거를 보인다
+                text += f" · {self.guard_note(info)} → 시장과 같이 빠졌고 큰손 매수 중: 일시적 하락으로 보고 보유"
             return text
         if target:
             low = rsi[rsi < self.oversold]
