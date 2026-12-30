@@ -73,3 +73,22 @@ def test_bot_tick_notifies_but_does_not_trade(tmp_path):
     assert broker.positions == {} and bot.state.orders == 0
     bot.tick(datetime(2026, 10, 18, 10, 0, tzinfo=KST))  # 일요일: 아무것도 안 함
     assert "급등" in bot.describe() and "60초" in bot.describe()
+
+
+def test_rate_limit_pauses_recording(tmp_path):
+    from datetime import timedelta
+
+    class Limited(PaperBroker):
+        calls = 0
+
+        def daily_ohlcv(self, symbol, days=120):
+            self.calls += 1
+            raise RuntimeError("호출 유량 초과(429): [IGW42901] 시스템 총 호출 거래건수를 초과하였습니다.")
+
+    broker = Limited(prices={"A": bars(105.0, 1000.0), "B": bars(105.0, 1000.0)})
+    w = TickWatcher(broker, ["A", "B"], data_dir=tmp_path / "ticks")
+    assert w.poll(NOW) == [] and broker.calls == 1  # 첫 429 에서 그 바퀴 중단
+    w.poll(NOW + timedelta(minutes=10))
+    assert broker.calls == 1  # 30분 동안 쉼
+    w.poll(NOW + timedelta(minutes=31))
+    assert broker.calls == 2

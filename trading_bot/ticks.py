@@ -16,7 +16,7 @@ from __future__ import annotations
 import csv
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
 from .broker.base import Broker
@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 SESSION_MINUTES = 390  # 09:00 ~ 15:30
 MIN_ELAPSED = 10  # 장 시작 직후는 거래량 비율이 튀므로 10분은 지난 것으로 계산
 BASELINE_DAYS = 20
+COOLDOWN_MIN = 30  # 호출 한도 초과(429) 시 시세 기록을 쉬는 시간
 
 
 @dataclass
@@ -45,6 +46,7 @@ class TickWatcher:
         self.vol_ratio = vol_ratio
         self.min_change = min_change
         self.alerted: dict[str, set[str]] = {}  # 날짜 -> 오늘 이미 알린 종목
+        self.cooldown_until: datetime | None = None  # 증권사 호출 한도 초과(429) 뒤 쉬는 시각
 
     def describe(self) -> str:
         return (f"관심 {len(self.symbols)}종목 기록 · 급등 알림: 거래량 평소 {self.vol_ratio:g}배 이상"
@@ -52,6 +54,8 @@ class TickWatcher:
 
     def poll(self, now: datetime) -> list[Spike]:
         """관심 종목을 한 바퀴 돌며 기록하고, 새로 감지된 급등만 돌려준다."""
+        if self.cooldown_until and now < self.cooldown_until:
+            return []  # 호출 한도 초과 뒤에는 매매용 호출을 위해 시세 기록을 잠시 쉰다
         today = now.date()
         path = self.data_dir / f"{today.isoformat()}.csv"
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -66,6 +70,10 @@ class TickWatcher:
                 try:
                     df = self.broker.daily_ohlcv(sym, BASELINE_DAYS + 1)
                 except Exception as e:
+                    if "429" in str(e):
+                        self.cooldown_until = now + timedelta(minutes=COOLDOWN_MIN)
+                        log.warning("증권사 호출 한도 초과 → 시세 기록 %d분 쉼: %s", COOLDOWN_MIN, e)
+                        break
                     log.warning("시세 기록 실패 %s: %s", sym, e)
                     continue
                 if df.empty or df.index[-1].date() != today:
