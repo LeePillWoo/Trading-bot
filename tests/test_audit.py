@@ -48,3 +48,13 @@ def test_strategy_report_runs_all_variants(tmp_path, monkeypatch, capsys):
     for label, *_ in audit.variants({}):
         assert f"\n{label} | " in out
     assert "단순보유 | " in out
+
+
+def test_backtest_account_limits():
+    from trading_bot.backtest import _account_limits
+    from trading_bot.config import RiskConfig
+    small = RiskConfig(max_single_pct=0.35, order_margin=1.3)
+    assert _account_limits(0, 100_000, 350_000, 200_000, 100_000, small) == 1  # 몫보다 비싸도 1주
+    assert _account_limits(0, 100_000, 350_000, 120_000, 100_000, small) == 0  # 증거금 13만원 부족
+    assert _account_limits(0, 150_000, 350_000, 350_000, 150_000, small) == 0  # 총자산의 35% 초과
+    assert _account_limits(5, 100, 1000, 500, 100, RiskConfig()) == 5  # 기본은 제한 없음

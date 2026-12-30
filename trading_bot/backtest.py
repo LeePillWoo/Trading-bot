@@ -73,8 +73,17 @@ def run_backtest(data: dict[str, pd.DataFrame], strategy: Strategy, cash: float 
     if getattr(strategy, "intraday", False):
         return _run_intraday(data, strategy, cash, risk, commission, sell_tax)
     if getattr(strategy, "portfolio", False):
-        return _run_portfolio(data, strategy, cash, commission, sell_tax, risk.stop_loss_pct)
+        return _run_portfolio(data, strategy, cash, commission, sell_tax, risk)
     return _run_daily(data, strategy, cash, risk, commission, sell_tax)
+
+
+def _account_limits(qty: int, one: float, equity: float, cash: float, prev_close: float, risk: RiskConfig) -> int:
+    """소액 계좌 조건: 몫보다 비싸도 1주는 사기(max_single_pct), 시장가 증거금(order_margin)."""
+    if qty <= 0 and risk.max_single_pct and one <= min(cash, equity * risk.max_single_pct):
+        qty = 1
+    if risk.order_margin:
+        qty = min(qty, int(cash // (prev_close * risk.order_margin)))
+    return qty
 
 
 def _benchmark(data: dict[str, pd.DataFrame], index: pd.DatetimeIndex, start: float) -> pd.Series:
@@ -115,11 +124,8 @@ def _run_daily(data, strategy, cash, risk, commission, sell_tax) -> BacktestResu
                 t.exit_date, t.exit_price, t.reason = date, open_price, action.split(":", 1)[1]
             elif action == "buy" and sym not in positions:
                 qty = position_size(prev_equity, cash, open_price, risk, commission)
-                if qty <= 0 and risk.max_single_pct and \
-                        open_price * (1 + commission) <= min(cash, prev_equity * risk.max_single_pct):
-                    qty = 1
-                if risk.order_margin:
-                    qty = min(qty, int(cash // (last_close.get(sym, open_price) * risk.order_margin)))
+                qty = _account_limits(qty, open_price * (1 + commission), prev_equity, cash,
+                                      last_close.get(sym, open_price), risk)
                 if qty > 0:
                     cash -= open_price * qty * (1 + commission)
                     t = Trade(sym, date, open_price, qty)
@@ -191,7 +197,7 @@ def _run_intraday(data, strategy, cash, risk, commission, sell_tax) -> BacktestR
     return BacktestResult(equity=equity, trades=trades, benchmark=_benchmark(data, equity.index, equity.iloc[0]))
 
 
-def _run_portfolio(data, strategy, cash, commission, sell_tax, stop_loss: float = 0.0) -> BacktestResult:
+def _run_portfolio(data, strategy, cash, commission, sell_tax, risk: RiskConfig) -> BacktestResult:
     """듀얼 모멘텀/로테이션: 달(주)이 바뀐 첫 거래일 시가에 리밸런싱 (선택은 전날 종가까지의 데이터로).
 
     stop_loss > 0 이면 실매매처럼 장중 손절: 매수가 × (1 - stop_loss) 에 닿으면 그 가격에 매도
@@ -200,6 +206,7 @@ def _run_portfolio(data, strategy, cash, commission, sell_tax, stop_loss: float 
     closes = pd.DataFrame({s: df["close"] for s, df in data.items()}).sort_index()
     opens = pd.DataFrame({s: df["open"] for s, df in data.items()}).reindex(closes.index)
     lows = pd.DataFrame({s: df["low"] for s, df in data.items()}).reindex(closes.index)
+    stop_loss = risk.stop_loss_pct
     dates = closes.index
     positions: dict[str, Trade] = {}
     trades: list[Trade] = []
@@ -226,8 +233,9 @@ def _run_portfolio(data, strategy, cash, commission, sell_tax, stop_loss: float 
                 price = opens.at[date, sym]
                 if sym in positions or pd.isna(price):
                     continue
-                budget = min(equity * strategy.weight, cash)
-                qty = int(budget // (float(price) * (1 + commission)))
+                one = float(price) * (1 + commission)
+                qty = int(min(equity * strategy.weight, cash) // one)
+                qty = _account_limits(qty, one, equity, cash, last_close.get(sym, float(price)), risk)
                 if qty > 0:
                     cash -= float(price) * qty * (1 + commission)
                     t = Trade(sym, date, float(price), qty)

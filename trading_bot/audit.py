@@ -131,7 +131,8 @@ def variants(params: dict) -> list[tuple[str, str, dict]]:
                          ("매도60", {"overbought": 60}), ("매도80", {"overbought": 80}),
                          ("늦은매수X", {"entry_max": 45})]:
         v.append((name, "rsi", {**params, **change}))
-    return v + [("추세sma", "sma", {}), ("돌파", "breakout", {}), ("월모멘텀", "dual_momentum", {"top_n": 5})]
+    return v + [("추세sma", "sma", {}), ("돌파", "breakout", {}), ("월모멘텀", "dual_momentum", {"top_n": 5}),
+                ("월모멘+필터", "dual_momentum", {"top_n": 5, "market_ma": 120})]
 
 
 def _period(eq: pd.Series) -> tuple[float, float]:
