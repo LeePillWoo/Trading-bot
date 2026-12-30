@@ -251,7 +251,9 @@ class NamuhBroker(Broker):
                 sym = _symbol(r.get("iem_cd", ""))
                 positions[sym] = Position(sym, qty, _num(r.get("phs_pr")), _num(r.get("now_pr")))
         # D+2 예수금(결제 예정분 반영)을 주문 가능 현금으로 사용
-        cash = _num(summary.get("nxt2_dd_dca")) or _num(summary.get("dca"))
+        # (0원이면 0원이 맞다. 값이 아예 없을 때만 오늘 예수금을 쓴다)
+        d2 = summary.get("nxt2_dd_dca")
+        cash = _num(d2) if str(d2 if d2 is not None else "").strip() else _num(summary.get("dca"))
         # 보유 수량은 결제 기준이라 판 주식이 2영업일간 남아 보임 → 총자산은 증권사 순자산 사용
         return Account(cash=cash, positions=positions, total=_num(summary.get("nas_amt")))
 
@@ -286,7 +288,7 @@ class NamuhBroker(Broker):
     def _order(self, side: str, symbol: str, qty: int, price: float) -> OrderResult:
         try:
             limit = self.buyable_quantity(symbol, price) if side == "buy" else self.sellable_quantity(symbol)
-        except NamuhApiError as e:
+        except (NamuhApiError, requests.RequestException) as e:
             return OrderResult(symbol, side, qty, price, ok=False, message=str(e))
         if limit < qty:
             log.warning("%s %s: 요청 %d주 > 가능 %d주, 가능 수량으로 조정", symbol, side, qty, limit)
@@ -308,8 +310,13 @@ class NamuhBroker(Broker):
         path = "/krstock/order/v1/cashBuy" if side == "buy" else "/krstock/order/v1/cashSell"
         try:
             data = self._post(self.trade_url, path, input_0)
+        except requests.RequestException as e:
+            # 주문은 접수됐는데 응답만 못 받았을 수 있다 → 실패로 단정하고 다시 내면 두 번 사게 된다
+            return OrderResult(symbol, side, qty, price, ok=False, uncertain=True,
+                               message=f"주문 응답 없음 ({type(e).__name__})")
         except NamuhApiError as e:
-            return OrderResult(symbol, side, qty, price, ok=False, message=str(e))
+            return OrderResult(symbol, side, qty, price, ok=False, message=str(e),
+                               uncertain=str(e).startswith("HTTP 5"))
         order_no = str((_rows(data.get("Output_0")) or [{}])[0].get("mkt_orr_no", "")).strip()
         return OrderResult(symbol, side, qty, price, order_id=order_no, ok=bool(order_no),
                            message=_message(data))

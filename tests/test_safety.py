@@ -72,6 +72,8 @@ def test_daily_loss_limit_pauses(tmp_path):
 def test_holiday_no_trading(tmp_path):
     bot, broker, rec = make(tmp_path, end="2026-10-16")  # 10/19 일봉 없음
     bot.step(AM)
+    assert broker.positions == {} and not bot.state.holiday  # 10시 개장일 수 있어 아직 단정하지 않음
+    bot.step(AM.replace(hour=10, minute=35))
     assert broker.positions == {} and bot.state.holiday
     assert any("휴장일" in m for m in rec.messages)
 
@@ -160,6 +162,7 @@ def test_flow_strategy_report_and_missing_flow(tmp_path):
                           commission=0, sell_tax=0)
     rec2 = Recorder()
     bot2 = TradingBot(broker2, SmaFlowStrategy(), cfg, state_path=tmp_path / "s2.json", notifier=rec2)
-    bot2.step(AM)
+    for _ in range(6):  # 몇 번 다시 시도한 뒤 포기하고 알림
+        bot2.step(AM)
     assert broker2.positions == {}
-    assert any("수급 조회 실패" in m for m in rec2.messages)
+    assert any("데이터 조회 실패" in m or "판단 못 한 종목" in m for m in rec2.messages)

@@ -39,6 +39,7 @@ class OrderResult:
     order_id: str = ""
     ok: bool = True
     message: str = ""
+    uncertain: bool = False  # 응답이 끊겨 체결됐는지 모름 (봇이 현금 변화로 확인한다)
 
 
 class Broker(ABC):

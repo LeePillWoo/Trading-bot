@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, time as dtime
@@ -45,8 +46,16 @@ MARKET_CLOSE = dtime(15, 30)
 CLOSE_REPORT_TIME = dtime(15, 35)
 ERROR_NOTIFY_INTERVAL = 1800  # 같은 오류는 30분에 한 번만 알림
 HEARTBEAT_SEC = 3600  # 1시간마다 로그에 작동 기록
+HISTORY_DAYS = 500  # 신호 계산에 쓰는 일봉·수급 기간. 둘이 같아야 백테스트와 같은 판단이 나온다
+DATA_RETRIES = 4  # 시세·수급 조회가 일부 실패하면 점검 주기마다 이 횟수까지 다시 시도한 뒤 나머지만 매매
+# 오늘 일봉이 없을 때 휴장으로 단정하는 시각. 새해 첫 거래일·수능일은 10시에 개장한다
+HOLIDAY_DECIDE = dtime(10, 30)
 HALT_RETRIES = 8  # 서킷브레이커 등 거래 중단으로 주문이 거부되면 점검 주기마다 최대 이 횟수까지 다시 시도
 _HALT = re.compile(r"CB|서킷|브레이커|거래\s*중단|거래\s*정지|매매\s*정지")
+
+
+class NotReady(Exception):
+    """아직 매매 판단을 할 수 없음 (개장 전이거나 데이터 조회 실패) → 다음 점검 때 다시."""
 
 
 def is_halt(message: str) -> bool:
@@ -103,7 +112,7 @@ class BotState:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
-        data = json.loads(self.path.read_text()) if self.path.exists() else {}
+        data = self._load()
         self.date: str = data.get("date", "")
         self.orders: int = data.get("orders", 0)
         self.rebalanced: bool = data.get("rebalanced", False)
@@ -135,8 +144,25 @@ class BotState:
         # 오늘 체결 접수된 매매 (보고용): {"side","symbol","qty","buy","sell","pnl","reason"}
         self.trades_today: list[dict] = data.get("trades_today", [])
         self.halt_tries: int = data.get("halt_tries", 0)  # 오늘 거래 중단으로 매매를 다시 시도한 횟수
+        self.data_tries: int = data.get("data_tries", 0)  # 오늘 데이터 조회 실패로 다시 시도한 횟수
         # 매도 기록 (복기용, review.py): 판 뒤 가격이 어떻게 됐는지 금요일·월말에 평가
         self.exits: list[dict] = data.get("exits", [])
+
+    @property
+    def backup(self) -> Path:
+        return self.path.with_name(self.path.name + ".bak")
+
+    def _load(self) -> dict:
+        if not self.path.exists():
+            return {}
+        try:
+            return json.loads(self.path.read_text())
+        except ValueError:
+            # 장부를 잃으면 산 종목을 영영 팔지 못한다 → 직전 저장본으로 복구, 그것도 없으면 시작하지 않는다
+            if self.backup.exists():
+                log.error("상태 파일이 손상돼 직전 저장본으로 복구합니다: %s", self.backup)
+                return json.loads(self.backup.read_text())
+            raise ValueError(f"상태 파일이 손상됐습니다: {self.path}") from None
 
     def roll(self, today: str) -> None:
         if self.date != today:
@@ -145,11 +171,11 @@ class BotState:
             self.start_equity = 0.0
             self.realized_today = 0.0
             self.trades_today = []
-            self.halt_tries = 0
+            self.halt_tries = self.data_tries = 0
             self.save()
 
     def save(self) -> None:
-        self.path.write_text(json.dumps({
+        text = json.dumps({
             "date": self.date, "orders": self.orders, "rebalanced": self.rebalanced,
             "close_reported": self.close_reported, "holiday": self.holiday,
             "start_equity": self.start_equity, "blocked": sorted(self.blocked),
@@ -159,7 +185,17 @@ class BotState:
             "portfolio_month": self.portfolio_month, "holdings": self.holdings,
             "universe": self.universe, "scalp": self.scalp, "trades_today": self.trades_today,
             "halt_tries": self.halt_tries, "exits": self.exits,
-        }, ensure_ascii=False, indent=2))
+            "data_tries": self.data_tries,
+        }, ensure_ascii=False, indent=2)
+        # 임시 파일에 다 쓴 뒤 바꿔치기: 저장 도중 앱이 죽어도(안드로이드) 파일이 반쪽이 되지 않는다
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        with tmp.open("w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if self.path.exists():
+            shutil.copyfile(self.path, self.backup)
+        os.replace(tmp, self.path)
 
 
 def flow_note(df: pd.DataFrame, days: int = 5) -> str:
@@ -200,6 +236,8 @@ class TradingBot:
         self.reasons: dict[str, str] = {}  # 오늘 판단에서 종목별 매수/매도 이유 (보고용)
         self.priority: dict[str, float] = {}  # 오늘 매수 우선순위 (작을수록 먼저)
         self.halted = ""  # 이번 매매 중 거래 중단(서킷브레이커 등)으로 거부된 사유
+        self.failed: list[str] = []  # 이번 매매에서 데이터 조회 실패로 판단 못 한 종목
+        self.settle_wait = 5  # 주문 응답이 끊겼을 때 현금 변화를 확인하기 전 기다리는 시간(초)
         self.unaffordable: list[str] = []  # 이번 매매에서 현금이 모자라 못 산 종목 (보고용)
         if scalp_cfg and scalp_cfg.budget_pct > 0:
             from .scalp import ScalpManager
@@ -328,7 +366,7 @@ class TradingBot:
         """전략 입력 데이터 (일봉 + 시장 지수 + 수급). 조회 실패 시 None."""
         today = datetime.now(KST).date()
         try:
-            df = self.broker.daily_ohlcv(sym, days=strategy.warmup + 250)
+            df = self.broker.daily_ohlcv(sym, days=HISTORY_DAYS)
         except Exception as e:
             log.warning("%s 일봉 조회 실패: %s", sym, e)
             return None
@@ -337,9 +375,10 @@ class TradingBot:
             df = df.join(mkt, how="left")
         if getattr(strategy, "needs_flow", False):
             try:
-                df = with_flow(df, self.broker.investor_flow(sym, days=strategy.warmup + 60))
+                df = with_flow(df, self.broker.investor_flow(sym, days=HISTORY_DAYS))
             except Exception as e:
                 log.warning("%s 수급 조회 실패: %s", sym, e)
+                return None
         return df
 
     def review_text(self, now: datetime, mode: str) -> str:
@@ -373,7 +412,7 @@ class TradingBot:
         if any(getattr(sl.strategy, "guard", 0) for sl in self.sleeves):
             from .market import BENCHMARK
             try:
-                mkt = self.broker.daily_ohlcv(BENCHMARK[0], days=400)["close"].rename("mkt")
+                mkt = self.broker.daily_ohlcv(BENCHMARK[0], days=HISTORY_DAYS)["close"].rename("mkt")
             except Exception:
                 pass
         holdings = []
@@ -543,6 +582,31 @@ class TradingBot:
             return False
         return True
 
+    def _cash(self) -> float | None:
+        try:
+            return self.broker.account().cash
+        except Exception:
+            return None
+
+    def _send(self, side: str, symbol: str, qty: int, price: float):
+        """주문을 낸다. 응답이 끊겨 체결 여부를 모르면 현금(D+2)이 움직였는지로 확인한다."""
+        before = self._cash()
+        res = getattr(self.broker, side)(symbol, qty)
+        if res.ok or not res.uncertain:
+            return res
+        log.warning("%s %s 주문 응답 없음 → 현금 변화로 확인", symbol, side)
+        time.sleep(self.settle_wait)
+        after = self._cash()
+        name = f"{self.label_of(symbol)} {'매수' if side == 'buy' else '매도'} {qty}주"
+        if before is None or after is None:
+            self.notify(f"⚠️ {name}: 주문 응답이 끊겼고 계좌도 조회되지 않습니다. 나무 앱에서 체결됐는지 꼭 확인해 주세요. "
+                        f"봇 장부에는 반영하지 않았습니다.")
+            return res
+        moved = before - after if side == "buy" else after - before
+        if moved >= qty * price * 0.5:
+            return replace(res, ok=True, order_id="응답 없음 (현금 변화로 체결 확인)")
+        return res
+
     def _sell(self, sleeve: Sleeve, symbol: str, acc: Account, reason: str) -> bool:
         """슬리브 장부에 있는 자기 몫만 매도."""
         held = self.ledger(sleeve).get(symbol)
@@ -558,7 +622,7 @@ class TradingBot:
             sell_price = self._price(symbol, acc)
         except Exception:
             sell_price = held["price"]
-        res = self.broker.sell(symbol, qty)
+        res = self._send("sell", symbol, qty, sell_price)
         if not res.ok and is_halt(res.message):
             self.halted = res.message  # 거래 중단: 주문이 나가지 않았으므로 횟수에 안 셈, 나중에 다시 시도
             log.warning("매도 거부(거래 중단) %s: %s", symbol, res.message)
@@ -585,7 +649,7 @@ class TradingBot:
                         f"매도 약 {sell_price:,.0f} × {res.qty} = 약 {won(proceeds)}\n"
                         f"{arrow(diff)} {b(f'{diff:+,.0f}원')} ({pct(diff / cost if cost else 0.0)})\n"
                         f"주문번호 {esc(res.order_id)}", html=True)
-        elif "수량" in res.message and not pos:
+        elif res.message in ("주문 가능 수량 0", "보유 수량 부족") and not pos:
             # 증권사 기준으로도 팔 수량이 없음 (직접 매도한 경우 등) → 장부 정리
             self.ledger(sleeve).pop(symbol, None)
             self.notify(f"ℹ️ {sleeve.tag}{self.label_of(symbol)}: 계좌에 매도 가능 수량이 없어 장부에서 정리했습니다 "
@@ -622,7 +686,7 @@ class TradingBot:
                 self.unaffordable.append(symbol)
                 return False
             qty = min(qty, limit)
-        res = self.broker.buy(symbol, qty)
+        res = self._send("buy", symbol, qty, price)
         if not res.ok and is_halt(res.message):
             self.halted = res.message
             log.warning("매수 거부(거래 중단) %s: %s", symbol, res.message)
@@ -646,21 +710,26 @@ class TradingBot:
         """(종목별 목표 포지션, 오늘 거래일 여부). 오늘 일봉이 하나라도 있으면 거래일."""
         strategy = sleeve.strategy
         targets, trading_day = {}, False
+        self.failed = []
+        symbols = list(sleeve.symbols) + [s for s in self.ledger(sleeve) if s not in sleeve.symbols]
         mkt = None
         if getattr(strategy, "guard", 0):  # 상황 판단 손절: 시장(코스피200 추종) 흐름과 비교
             from .market import BENCHMARK
             try:
-                mkt = self.broker.daily_ohlcv(BENCHMARK[0], days=strategy.warmup + 250)["close"].rename("mkt")
+                mkt = self.broker.daily_ohlcv(BENCHMARK[0], days=HISTORY_DAYS)["close"].rename("mkt")
             except Exception as e:
-                log.warning("시장 지수 조회 실패 (시장 비교 없이 판단): %s", e)
-        for sym in sleeve.symbols:
+                # 시장·수급 없이 계산하면 '손절했던 종목'이 보유 신호로 되살아나 되사게 된다 → 판단하지 않는다
+                log.warning("시장 지수 조회 실패: %s", e)
+                self.failed = symbols
+                return {}, False
+        for sym in symbols:
             try:
                 # RSI·돌파처럼 '진입 후 청산 신호까지 보유'하는 전략은 진입 시점이 수개월 전일 수 있어
-                # 넉넉히 1년치를 받아 백테스트와 같은 상태(보유/미보유)를 재현한다
-                df = self.broker.daily_ohlcv(sym, days=strategy.warmup + 250)
+                # 넉넉히 받아 백테스트와 같은 상태(보유/미보유)를 재현한다
+                df = self.broker.daily_ohlcv(sym, days=HISTORY_DAYS)
             except Exception as e:
-                log.exception("%s 일봉 조회 실패", sym)
-                self.notify_error(f"{sym} 일봉 조회 실패: {e}")
+                log.warning("%s 일봉 조회 실패: %s", sym, e)
+                self.failed.append(sym)
                 continue
             trading_day |= bool((df.index >= today).any())
             past = df[df.index < today]  # 장중 미완성 봉 제외
@@ -668,11 +737,11 @@ class TradingBot:
                 past = past.join(mkt, how="left")
             if getattr(strategy, "needs_flow", False):
                 try:
-                    flow = self.broker.investor_flow(sym, days=strategy.warmup + 60)
+                    flow = self.broker.investor_flow(sym, days=HISTORY_DAYS)
                 except Exception as e:
-                    log.exception("%s 수급 조회 실패", sym)
-                    self.notify_error(f"{sym} 수급 조회 실패 (수급 조건은 미충족으로 처리): {e}")
-                    flow = pd.DataFrame(columns=["foreign", "institution"], dtype=float)
+                    log.warning("%s 수급 조회 실패: %s", sym, e)
+                    self.failed.append(sym)
+                    continue
                 past = with_flow(past, flow)
                 self.flow_notes[sym] = flow_note(past)
             if len(past) < strategy.warmup:
@@ -830,6 +899,8 @@ class TradingBot:
                     + f"{i(f'최근 {strategy.lookback}거래일 수익률')}\n{note}")
         self.flow_notes = {}
         targets, trading_day = self.signals_for_today(sleeve, today)
+        if self.failed and self.state.data_tries < DATA_RETRIES:
+            raise NotReady(f"데이터 조회 실패 {len(self.failed)}종목")
         if targets and not trading_day:
             return None
         if not targets:
@@ -841,6 +912,9 @@ class TradingBot:
             lines.append(f"{'🟢' if t else '⚪'} {esc(self.label_of(s))} — {'보유' if t else '미보유'}")
             if s in held and self.reasons.get(s):  # 들고 있는 종목은 판단 근거(시장·수급 상황)도 표시
                 lines.append(f"   {i(self.reasons[s])}")
+        if self.failed:
+            lines.append(f"⚠️ {i('조회 실패로 판단 못 한 종목')}: "
+                         + ", ".join(esc(self.label_of(s)) for s in self.failed))
         if self.unaffordable:
             lines.append(f"💤 {i('현금 부족으로 못 산 종목')}: "
                          + ", ".join(esc(self.label_of(s)) for s in self.unaffordable))
@@ -857,6 +931,13 @@ class TradingBot:
             self.notify("⚠️ 계좌 총자산이 0원이라 오늘 매매를 건너뜁니다. "
                         "자금이 들어오면 다음 거래일 09:05에 자동으로 진행합니다.")
             return
+        if now.time() < HOLIDAY_DECIDE and self.sleeves[0].symbols:
+            try:
+                df = self.broker.daily_ohlcv(self.sleeves[0].symbols[0], 3)
+            except Exception:
+                df = None  # 아래 데이터 조회에서 다시 확인
+            if df is not None and not (df.index >= pd.Timestamp(now.date())).any():
+                raise NotReady("오늘 일봉이 아직 없음 (늦은 개장이거나 휴장)")
         parts = []
         for sleeve in self.sleeves:
             part = self.rebalance_sleeve(sleeve, now)
@@ -1000,7 +1081,13 @@ class TradingBot:
             return
         self.check_risk(self.broker.account())
         if not self.state.paused and not self.state.rebalanced and now.time() >= self.trade_time:
-            self.rebalance(now)
+            try:
+                self.rebalance(now)
+            except NotReady as e:
+                log.info("매매 보류, 다음 점검 때 다시: %s", e)
+                self.state.data_tries += bool(self.failed)
+                self.state.save()
+                return
             if self.halted and self.state.halt_tries < HALT_RETRIES:
                 return  # 거래 중단: 완료로 기록하지 않고 다음 점검 때 다시 시도
             self.state.rebalanced = True

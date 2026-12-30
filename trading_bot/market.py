@@ -33,7 +33,7 @@ def _row(df: pd.DataFrame, ma: int, lookback: int) -> dict | None:
 def market_report(broker, symbols: list[str], strategy, names: dict[str, str]) -> str:
     ma = getattr(strategy, "market_ma", 0) or 60
     lookback = getattr(strategy, "lookback", 60)
-    days = max(ma, lookback, getattr(strategy, "warmup", 0) + 250) + 15
+    days = max(ma, lookback, getattr(strategy, "warmup", 0) + 500)
     label = lambda s: f"{names.get(s, s)}({s})"  # noqa: E731
     lines = []
 
@@ -94,7 +94,7 @@ def market_report(broker, symbols: list[str], strategy, names: dict[str, str]) -
             if getattr(strategy, "needs_flow", False):
                 from .strategy import with_flow
                 try:
-                    past = with_flow(past, broker.investor_flow(s, 60))
+                    past = with_flow(past, broker.investor_flow(s, days))
                 except Exception:
                     pass
             if mkt is not None:
